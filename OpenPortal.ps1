@@ -830,10 +830,12 @@ function Invoke-Provisioner {
     $writer = New-Object System.IO.StreamWriter($logFile, $false, (New-Object System.Text.UTF8Encoding($false)))
     $prev = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'   # native stderr must not become a terminating error
+    $seen = New-Object System.Collections.Generic.List[string]
     try {
         $writer.WriteLine("# OpenPortal provisioner run $(Get-Date -Format o)")
         & $script:PythonExe @PyArgs 2>&1 | ForEach-Object {
             $line = "$_"
+            $seen.Add($line)
             # Keep the provisioner's stderr (its banner and PROVISION_ERROR) red, as before.
             if ($_ -is [System.Management.Automation.ErrorRecord]) {
                 Write-Host $line -ForegroundColor Red
@@ -846,7 +848,11 @@ function Invoke-Provisioner {
         $writer.Dispose()
         $ErrorActionPreference = $prev
     }
-    return $LASTEXITCODE
+    # The reason the provisioner prints when it stops, so a caller can show it
+    # rather than only pointing at the log file.
+    $reason = ($seen | Where-Object { $_ -match '^PROVISION_ERROR:' } | Select-Object -Last 1)
+    if (-not $reason) { $reason = ($seen | Where-Object { $_.Trim() } | Select-Object -Last 1) }
+    return [pscustomobject]@{ Code = $LASTEXITCODE; Error = "$reason" }
 }
 
 # The prebuilt files a --skip-build run needs. The provisioner builds them only
@@ -933,10 +939,10 @@ function Invoke-Phase1 {
                 "--attempts", $Attempts, "--log-dir", $logDir)
     $pyArgs += "--skip-build"
 
-    $code = Invoke-Provisioner -PyArgs $pyArgs -LogDir $logDir
-    if ($code -ne 0) {
+    $r = Invoke-Provisioner -PyArgs $pyArgs -LogDir $logDir
+    if ($r.Code -ne 0) {
         Write-AdbRecoveryHint
-        throw "Provisioner exited with code $code (see $logDir\provisioner.log)"
+        throw "Provisioner failed: $($r.Error)  (exit $($r.Code); full output in $logDir\provisioner.log)"
     }
 
     # Re-read state after the provisioner's reboots. Give the channel time to
@@ -1098,11 +1104,11 @@ function Invoke-Phase3 {
                 "--attempts", $Attempts, "--log-dir", $logDir)
     $pyArgs += "--skip-build"
 
-    $code = Invoke-Provisioner -PyArgs $pyArgs -LogDir $logDir
-    if ($code -ne 0) {
+    $r = Invoke-Provisioner -PyArgs $pyArgs -LogDir $logDir
+    if ($r.Code -ne 0) {
         Write-AdbRecoveryHint
-        throw ("Provisioner exited with code $code (see $logDir\provisioner.log). If the Portal is " +
-               "boot-looping, recover with: adb connect <ip>:5555 ; " +
+        throw ("Provisioner failed: $($r.Error)  (exit $($r.Code); full output in $logDir\provisioner.log). " +
+               "If the Portal is boot-looping, recover with: adb connect <ip>:5555 ; " +
                "`"$script:PythonExe`" `"$provisioner`" --serial <ip>:5555 --permission-grants-restore --skip-build")
     }
 
@@ -1290,13 +1296,13 @@ function Set-PresenceMessengerTrust {
                 "--attempts", $Attempts, "--log-dir", $logDir)
     $pyArgs += "--skip-build"
     try {
-        $code = Invoke-Provisioner -PyArgs $pyArgs -LogDir $logDir
+        $r = Invoke-Provisioner -PyArgs $pyArgs -LogDir $logDir
     } finally {
         Remove-Item Env:\PORTAL_SKIP_CLEAN_BOOT -ErrorAction SilentlyContinue
     }
-    if ($code -ne 0) {
+    if ($r.Code -ne 0) {
         Write-AdbRecoveryHint
-        throw "Provisioner exited with code $code (see $logDir\provisioner.log)"
+        throw "Provisioner failed: $($r.Error)  (exit $($r.Code); full output in $logDir\provisioner.log)"
     }
     $script:PortalIp = $null
     if (-not (Wait-PortalReady -TimeoutSeconds 180)) {
