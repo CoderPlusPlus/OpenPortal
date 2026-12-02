@@ -274,6 +274,7 @@ class PortalProvisioner:
         kiosk_home: bool = False,
         restore_kiosk_home: bool = False,
         disable_updates: bool = False,
+        force_ota_block: bool = False,
         enable_updates: bool = False,
         debloat: bool = False,
         restore_bloat: bool = False,
@@ -331,6 +332,7 @@ class PortalProvisioner:
         self.kiosk_home = kiosk_home
         self.restore_kiosk_home = restore_kiosk_home
         self.disable_updates = disable_updates
+        self.force_ota_block = force_ota_block
         self.ota_already_configured = False
         self.enable_updates = enable_updates
         self.debloat = debloat
@@ -3577,7 +3579,7 @@ class PortalProvisioner:
         print("AUDIO_PREFLIGHT installed=1 healthy=1 action=skip")
         return True
 
-    def ota_preflight(self) -> bool:
+    def ota_preflight(self, force: bool = False) -> bool:
         disabled = self.adb_run(
             ["shell", "pm", "list", "packages", "-d", "-u"],
             timeout=10,
@@ -3595,7 +3597,7 @@ class PortalProvisioner:
             ["shell", "dumpsys", "facebook.aloha.otaservice"], timeout=10
         ).stdout
         gate_false = "getBool(kFirmwareOtaUpdateEnable): false" in ota_dump
-        healthy = packages_disabled and gate_false
+        healthy = packages_disabled and gate_false and not force
         print(
             "OTA_PREFLIGHT "
             f"packages_disabled={int(packages_disabled)} "
@@ -6894,7 +6896,9 @@ class PortalProvisioner:
             self.write_state("pending")
         self.device_owner_already_configured = already_owner
         self.ota_already_configured = (
-            self.ota_preflight() if self.disable_updates else False
+            self.ota_preflight(force=self.force_ota_block)
+            if self.disable_updates
+            else False
         )
         if (
             self.disable_updates
@@ -6919,6 +6923,7 @@ class PortalProvisioner:
                 self.attempts,
                 phase_logs,
                 disable_updates=True,
+                force_ota_block=True,
                 skip_build=self.skip_build,
             ).provision()
             self.connect(wait_seconds=600)
@@ -7882,6 +7887,15 @@ def parse_args() -> argparse.Namespace:
             "MobileConfig override for the native OTA daemon"
         ),
     )
+    parser.add_argument(
+        "--force-ota-block",
+        action="store_true",
+        help=(
+            "with --disable-updates, rewrite the MobileConfig override even "
+            "when the OTA packages are already disabled and the gate already "
+            "reads false"
+        ),
+    )
     update_group.add_argument(
         "--enable-updates",
         action="store_true",
@@ -8104,6 +8118,8 @@ def parse_args() -> argparse.Namespace:
         help="directory for exploit attempt logs (default: a timestamp under /tmp)",
     )
     args = parser.parse_args()
+    if args.force_ota_block and not args.disable_updates:
+        parser.error("--force-ota-block requires --disable-updates")
     if args.permission_grants_dump:
         args.permission_grants = True
     if args.permission_grants_restore:
@@ -8241,6 +8257,7 @@ def main() -> int:
             kiosk_home=args.kiosk_home,
             restore_kiosk_home=args.restore_kiosk_home,
             disable_updates=args.disable_updates,
+            force_ota_block=args.force_ota_block,
             enable_updates=args.enable_updates,
             block_remote_wipe=args.block_remote_wipe,
             restore_remote_wipe=args.restore_remote_wipe,
