@@ -1,0 +1,210 @@
+<title>Portal+ 1041552900018050</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<meta name="claude:search" content="Field notes for the first-generation Meta Portal+ 15.6-inch smart display on firmware build 1041552900018050. Covers what no longer works (root, LineageOS, Play Services, USB-C dock) and the no-root setup that does: ADB sideloading, Aurora Store, SmartTube, launchers, Greek keyboard, wallpaper helper. Includes exact commands and measured results.">
+<style>
+:root{
+  --bg:#f4f6f8; --surface:#ffffff; --fg:#141a20; --muted:#55616d;
+  --line:#d7dee5; --accent:#2f6f8f; --accent-soft:#e3eef4;
+  --ok:#2c6e49; --ok-soft:#e4f0e9; --bad:#9d3a34; --bad-soft:#f7e6e4;
+  --warn:#8a5a13; --warn-soft:#f6ecda;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+  --body:Inter,system-ui,-apple-system,"Segoe UI",sans-serif;
+  --display:"Space Grotesk",Inter,system-ui,sans-serif;
+  color-scheme:light;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#0f1418; --surface:#171e24; --fg:#e6ebef; --muted:#9aa7b2;
+    --line:#2a343c; --accent:#7fb6d3; --accent-soft:#1b2a33;
+    --ok:#8fd0a9; --ok-soft:#16271d; --bad:#e79a93; --bad-soft:#2b1a19;
+    --warn:#e0b574; --warn-soft:#2a2316;
+    color-scheme:dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#0f1418; --surface:#171e24; --fg:#e6ebef; --muted:#9aa7b2;
+  --line:#2a343c; --accent:#7fb6d3; --accent-soft:#1b2a33;
+  --ok:#8fd0a9; --ok-soft:#16271d; --bad:#e79a93; --bad-soft:#2b1a19;
+  --warn:#e0b574; --warn-soft:#2a2316;
+  color-scheme:dark;
+}
+*{box-sizing:border-box}
+body{
+  margin:0; background:var(--bg); color:var(--fg); font-family:var(--body);
+  font-size:16px; line-height:1.65;
+  padding-left:max(16px,env(safe-area-inset-left,0px));
+  padding-right:max(16px,env(safe-area-inset-right,0px));
+  padding-block:0 4rem;
+}
+.wrap{max-width:74ch;margin:0 auto}
+header{padding-block:3.5rem 1.5rem;border-bottom:1px solid var(--line)}
+.eyebrow{font-size:.78rem;letter-spacing:.09em;text-transform:uppercase;color:var(--muted);font-weight:600}
+h1{font-family:var(--display);font-size:2.1rem;line-height:1.15;margin:.5rem 0 .4rem;text-wrap:balance;letter-spacing:-.01em}
+.sub{color:var(--muted);margin:0;max-width:60ch}
+h2{font-family:var(--display);font-size:1.32rem;margin:2.6rem 0 .6rem;letter-spacing:-.005em}
+h3{font-size:1rem;margin:1.6rem 0 .4rem}
+p{margin:.55rem 0}
+ul,ol{margin:.5rem 0 .5rem 1.1rem;padding:0}
+li{margin:.25rem 0}
+code{font-family:var(--mono);font-size:.86em;background:var(--accent-soft);padding:.12em .35em;border-radius:4px}
+pre{font-family:var(--mono);font-size:.82rem;line-height:1.55;background:var(--surface);border:1px solid var(--line);
+  border-radius:8px;padding:.85rem 1rem;overflow-x:auto;margin:.7rem 0}
+pre code{background:none;padding:0;font-size:inherit}
+table{width:100%;border-collapse:collapse;margin:.8rem 0;font-size:.93rem}
+th,td{text-align:left;padding:.5rem .55rem;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-size:.78rem;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.tablebox{overflow-x:auto}
+.chip{display:inline-block;font-size:.74rem;font-weight:600;letter-spacing:.03em;padding:.12rem .5rem;border-radius:999px;white-space:nowrap}
+.chip.ok{background:var(--ok-soft);color:var(--ok)}
+.chip.bad{background:var(--bad-soft);color:var(--bad)}
+.chip.warn{background:var(--warn-soft);color:var(--warn)}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:1rem 1.1rem;margin:1rem 0}
+.note{border-left:3px solid var(--accent);background:var(--accent-soft);border-radius:0 8px 8px 0;padding:.75rem 1rem;margin:1rem 0}
+.kv{display:grid;grid-template-columns:max-content 1fr;gap:.15rem 1rem;font-size:.93rem;margin:.6rem 0}
+.kv dt{color:var(--muted)}
+.kv dd{margin:0;font-family:var(--mono);font-size:.85rem;word-break:break-word}
+a{color:var(--accent)}
+footer{margin-top:3rem;padding-top:1.2rem;border-top:1px solid var(--line);color:var(--muted);font-size:.85rem}
+@media (max-width:520px){
+  h1{font-size:1.6rem}
+  .kv{grid-template-columns:1fr}
+  .kv dt{margin-top:.4rem}
+}
+</style>
+
+<div class="wrap">
+<header>
+  <div class="eyebrow">Field notes · December 2026</div>
+  <h1>Portal+ on build 1041552900018050</h1>
+  <p class="sub">What still works on a first-generation Meta Portal+ that shipped with the late-2026 firmware, what is permanently blocked, and the exact no-root setup that was verified on the device.</p>
+</header>
+
+<section>
+<h2>The device</h2>
+<dl class="kv">
+  <dt>Model</dt><dd>Portal+ 15.6" (first generation)</dd>
+  <dt>Codename</dt><dd>aloha</dd>
+  <dt>System</dt><dd>Android 9, API 28, arm64-v8a</dd>
+  <dt>Fingerprint</dt><dd>Facebook/aloha_prod/aloha:9/PKQ1.191202.001/1041552900018050:user/prod-keys</dd>
+  <dt>Kernel</dt><dd>4.4.153+ built 2026-10-29</dd>
+  <dt>Framework patch</dt><dd>2019-08-01 (old, framework only)</dd>
+</dl>
+<p>Two builds matter for this model. The 2018–2025 build <code>1041515800015050</code> is the one every community tool targets. The late-2026 build <code>1041552900018050</code> is what new and updated units now run, and it changes the rules.</p>
+</section>
+
+<section>
+<h2>Blocked: root, LineageOS, Play Services</h2>
+<p>The kernel in this build contains the GhostLock fix (<code>3bfdc63936dd</code>, CVE-2026-43499: <code>remove_waiter()</code> now uses <code>waiter::task</code> instead of <code>current</code>). The upstream maintainer confirmed this firmware is patched in <a href="https://github.com/jxlarrea/portal-root-kiosk-satellite/issues/44">issue #44</a>. Corrected symbol offsets cannot restore the primitive.</p>
+<ul>
+  <li><span class="chip bad">Blocked</span> Kernel exploit and every tool built on it: OpenPortal phases 1, 3, 5; Kiosk Satellite root provisioning; persistent wireless ADB.</li>
+  <li><span class="chip bad">Blocked</span> Bootloader unlock. Still Meta-keyed; no public exploit. LineageOS has never existed for any Portal.</li>
+  <li><span class="chip bad">Blocked</span> Play Services as a user app. GMS 26.49.31 crash-loops with <code>SecurityException: ... requests FLAG_SINGLE_USER, but app does not hold android.permission.INTERACT_ACROSS_USERS</code>. Play Store as a user app also cannot install apps (no <code>INSTALL_PACKAGES</code>).</li>
+</ul>
+
+<h3>Why the zygote route does not rescue it</h3>
+<p>CVE-2024-31317 is still present (framework patch is 2019). Injecting through <code>hidden_api_blacklist_exemptions</code> does give code execution as <code>u:r:system_app:s0</code>, UID 1000, from a native library inside an installed APK. Measured on this device:</p>
+<ul>
+  <li>read <code>/data/system/packages.xml</code>: allowed</li>
+  <li>open it read/write: denied (<code>EACCES</code>)</li>
+  <li>create files in <code>/data/system</code>: denied</li>
+</ul>
+<p>The shipped SELinux policy is decisive: app domains (<code>appdomain</code>) hold only <code>read getattr</code> on <code>system_data_file</code>; only <code>system_server</code> and daemons hold <code>write</code>. The privileged grant lives in that file, so it cannot be written without kernel root.</p>
+
+<h3>USB-C is not a dock</h3>
+<p>The port enumerates as a Facebook USB device (vendor <code>0x2ec6</code>, product <code>0x1801</code>) with gadget config <code>adb</code> only. No UVC camera interface, no USB audio, no DisplayPort or video input. It cannot be a second monitor, a webcam, or a speaker for a computer. What it does support: adb, file transfer, screenshots, and <a href="https://github.com/Genymobile/scrcpy">scrcpy</a> screen mirroring and control (video only; Android 9 has no scrcpy audio forwarding).</p>
+</section>
+
+<section>
+<h2>Working: the no-root setup</h2>
+<p>Everything below was installed and verified on this build over plain USB ADB.</p>
+
+<div class="tablebox">
+<table>
+  <thead><tr><th>Component</th><th>Package</th><th>Notes</th></tr></thead>
+  <tbody>
+    <tr><td>Launcher</td><td><code>ch.deletescape.lawnchair.plah</code> 2.0-2589</td><td>Conventional home plus app drawer. Newer Lawnchair and Immortal fail to start.</td></tr>
+    <tr><td>Launcher (alternative)</td><td><code>fr.neamar.kiss</code></td><td>Search-first, single screen, very light.</td></tr>
+    <tr><td>App store</td><td><code>com.aurora.store</code></td><td>Installs and updates apps without Play services.</td></tr>
+    <tr><td>YouTube</td><td><code>org.smarttube.stable</code> 32.97</td><td>Runs on Android 9; touch works; self-updates from GitHub.</td></tr>
+    <tr><td>Keyboard</td><td><code>com.android.inputmethod.latin</code></td><td>Built-in AOSP keyboard; add Greek as a system language.</td></tr>
+    <tr><td>Wallpaper</td><td>helper APK (<code>com.portalwall</code>)</td><td>Stock firmware has no wallpaper picker at all.</td></tr>
+  </tbody>
+</table>
+</div>
+
+<h3>1. Prepare the device</h3>
+<pre><code>adb devices -l
+adb shell getprop ro.build.fingerprint
+
+# Meta's verifier blocks non-Meta APKs; disable it for sideloading
+adb shell settings put global package_verifier_enable 0
+adb shell settings put global verifier_verify_adb_installs 0
+adb shell pm disable-user --user 0 com.facebook.appverifier</code></pre>
+
+<h3>2. Install the launcher and set it as home</h3>
+<pre><code>adb install -r Lawnchair.2.0-2589.apk
+adb shell pm grant ch.deletescape.lawnchair.plah android.permission.READ_EXTERNAL_STORAGE
+adb shell cmd package set-home-activity \
+  ch.deletescape.lawnchair.plah/ch.deletescape.lawnchair.LawnchairLauncher</code></pre>
+<p>Lawnchair v2 uses component <code>ch.deletescape.lawnchair.plah/ch.deletescape.lawnchair.LawnchairLauncher</code>. Its home has a dock and an app drawer; pinch gestures do not open an overview on this build, use long-press and <em>Arrange Pages</em>.</p>
+
+<h3>3. Apps</h3>
+<pre><code># Aurora Store (F-Droid build)
+adb install -r com.aurora.store_77.apk
+
+# SmartTube (arm64 release from GitHub)
+adb install -r SmartTube_stable_32.97_arm64-v8a.apk</code></pre>
+
+<h3>4. Greek and English keyboard</h3>
+<p>The built-in keyboard follows system languages. Per-language switches are locked while <em>Use system languages</em> is on.</p>
+<ol>
+  <li>Settings → System → Languages &amp; input → Languages</li>
+  <li>Add a language → Ελληνικά; keep English first so the UI stays English</li>
+  <li>Verify: <code>adb shell dumpsys input_method | grep -i subtype</code> shows English (US) and Greek</li>
+</ol>
+
+<h3>5. Wallpaper</h3>
+<p>There is no <code>com.android.wallpaperpicker</code> on this firmware, so "Set as wallpaper" from any app fails. A four-line helper activity using <code>WallpaperManager.setBitmap</code> works:</p>
+<pre><code>adb push image.jpg /sdcard/Download/
+adb shell am start -n com.portalwall/.SetWall --es path /sdcard/Download/image.jpg</code></pre>
+
+<h3>6. Keyboard in SmartTube</h3>
+<p>SmartTube's search field is TV-style. Tap it, then tap or press OK once more; the IME appears. The globe key switches between English and Greek.</p>
+</section>
+
+<section>
+<h2>Gotchas that cost time</h2>
+<ul>
+  <li><strong>10-second attach window.</strong> Any app process that has not attached within 10&nbsp;s is killed. Lawnchair 12.1 (7&nbsp;MB dex) and Immortal 1.74 (34&nbsp;MB dex) fail every time; Lawnchair v2 and KISS attach.</li>
+  <li><strong>Zygote experiments degrade startup.</strong> Repeated <code>hidden_api_blacklist_exemptions</code> spawns left every new app failing to attach until a reboot. Reboot the device after any such testing.</li>
+  <li><strong>APK installs need code.</strong> A test APK without <code>classes.dex</code> and without <code>android:hasCode="false"</code> fails with <code>INSTALL_FAILED_INVALID_APK ... code is missing</code>.</li>
+  <li><strong>Stuck install sessions.</strong> After many failed installs, <code>adb install</code> hangs at commit. A reboot clears the session state.</li>
+  <li><strong>ADB does not survive reboots.</strong> Re-enable <em>Settings → Debug → ADB Enabled</em> and accept the prompt after each reboot.</li>
+  <li><strong>No page removal shortcut.</strong> Extra home pages are removed by long-press → Arrange Pages → drag a page to Remove; the default page is refused, so move the page you want to the first position first.</li>
+</ul>
+</section>
+
+<section>
+<h2>Tools from this work</h2>
+<ul>
+  <li><strong>OpenPortal.sh</strong> — bash port of OpenPortal.ps1 for macOS and Linux, five phases, full parity with the Windows script. On this build it refuses the exploit phases in under a second with a clear message instead of failing deep inside the provisioner. Unlicense project: <a href="https://github.com/CoderPlusPlus/OpenPortal">CoderPlusPlus/OpenPortal</a>.</li>
+  <li><strong>Zygote probe</strong> — APK builder and runner that demonstrates code execution as <code>system_app</code> and measures what SELinux allows. Research only; it cannot grant permissions.</li>
+  <li><strong>Wallpaper helper</strong> — minimal APK source, sets any image through <code>WallpaperManager</code>.</li>
+</ul>
+<div class="note">If you are on build <code>1041515800015050</code> instead, the full exploit path still works: use OpenPortal as shipped. This page is specifically about <code>1041552900018050</code>, where that path is patched.</div>
+</section>
+
+<section>
+<h2>Links</h2>
+<ul>
+  <li><a href="https://github.com/CoderPlusPlus/OpenPortal">OpenPortal</a> and <a href="https://github.com/jxlarrea/portal-root-kiosk-satellite">portal-root-kiosk-satellite</a></li>
+  <li><a href="https://github.com/fcjr/unmetaportal">unmetaportal</a> — no-root de-Meta conversion</li>
+  <li><a href="https://github.com/starbrightlab/immortal">Immortal</a> — Portal launcher (does not run on this build)</li>
+  <li><a href="https://github.com/yuliskov/SmartTube">SmartTube</a>, <a href="https://auroraoss.com">Aurora Store</a>, <a href="https://github.com/Genymobile/scrcpy">scrcpy</a></li>
+</ul>
+</section>
+
+<footer>
+  Measured on one Portal+ running <code>1041552900018050</code>, December 2026. Firmware differences change these results; check <code>ro.build.fingerprint</code> before following any exploit guide.
+</footer>
+</div>
