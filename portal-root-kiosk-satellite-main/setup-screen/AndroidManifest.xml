@@ -14,6 +14,8 @@
         android:label="Portal Setup Screen"
         android:persistent="false">
 
+        <!-- The launcher and the revert script drive the setup screen with 'am start' from the
+             adb shell, which holds NETWORK_SETTINGS; no app the user installs does. -->
         <activity
             android:name=".SetupActivity"
             android:exported="true"

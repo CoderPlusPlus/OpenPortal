@@ -1,15 +1,22 @@
 package dev.portal.setupscreen;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
+import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.Settings;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -42,16 +49,24 @@ public final class SetupActivity extends Activity {
     private static final String EXTRA_SUBSTEP = "substep";
     private static final String EXTRA_SUBSTATE = "substate";
     private static final String EXTRA_COUNTDOWN = "countdown";
+    private static final String EXTRA_COUNTDOWN_REASON = "countdownreason";
+    private static final String EXTRA_DIALOG = "dialog";
+    private static final String EXTRA_DIALOG_TOKEN = "dialogtoken";
     private static final String PREFS_NAME = "setup-state";
     private static final String PREF_STATE = "state";
     private static final String PREF_RECEIVED = "received";
     static final long STATE_MAX_AGE_MS = 24L * 60 * 60 * 1000;
     private static final String DEFAULT_TITLE = "Setting up your Portal";
+    private static final long SLOW_RESTART_MS = 6000L;
+    private static final String SLOW_RESTART_MESSAGE =
+            "The reboot is taking longer than expected. Please hold the power button to shut down"
+                    + " normally and then turn the Portal back on.";
 
     private static final int STATE_DONE = 0;
     private static final int STATE_ACTIVE = 1;
     private static final int STATE_PENDING = 2;
     private static final int STATE_FAILED = 3;
+    private static final int STATE_SKIPPED = 4;
 
     private static final int COLOR_BACKGROUND = Color.parseColor("#0F1216");
     private static final int COLOR_TITLE = Color.parseColor("#FFFFFF");
@@ -70,10 +85,12 @@ public final class SetupActivity extends Activity {
 
     private static final class Item {
         final String text;
+        final String detail;
         final int state;
 
-        Item(String text, int state) {
+        Item(String text, String detail, int state) {
             this.text = text;
+            this.detail = detail;
             this.state = state;
         }
     }
@@ -120,6 +137,8 @@ public final class SetupActivity extends Activity {
     private LinearLayout countdownPanel;
     private TextView countdownLabel;
     private TextView countdownNumber;
+    private TextView countdownReasonView;
+    private TextView countdownNotice;
 
     private List<Group> groups = Collections.emptyList();
     private String title = DEFAULT_TITLE;
@@ -127,8 +146,20 @@ public final class SetupActivity extends Activity {
     private String error = "";
     private boolean finished;
     private String countdown = "";
+    private String countdownReason = "";
+    private boolean slowRestartShown;
+    private AlertDialog needsInternetDialog;
+    private String dialogToken = "";
     // Whether the screen already holds a state; a countdown tick then leaves the checklist alone.
     private boolean contentShown;
+    private final Handler slowRestartHandler = new Handler(Looper.getMainLooper());
+    private final Runnable slowRestart = new Runnable() {
+        @Override
+        public void run() {
+            slowRestartShown = true;
+            renderCountdown();
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedState) {
@@ -146,11 +177,19 @@ public final class SetupActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        setTurnScreenOn(true);
         if (applyState(intent)) {
             render();
         } else {
             renderCountdown();
         }
+    }
+
+    @Override
+    protected void onDestroy() {
+        dismissNeedsInternetDialog();
+        slowRestartHandler.removeCallbacks(slowRestart);
+        super.onDestroy();
     }
 
     @Override
@@ -161,40 +200,122 @@ public final class SetupActivity extends Activity {
         }
     }
 
-    // The launcher and the revert script send the display state as one JSON string, a substep update
-    // for one item, or a countdown; a start with none of those puts back the last stored state.
-    // Returns whether the checklist itself changed, so a countdown tick only redraws its panel.
+    // The scripts send the state, a substep update or a countdown; a start with none puts
+    // back the stored state. Returns whether the checklist changed, so a countdown tick
+    // only redraws its panel.
     private boolean applyState(Intent intent) {
         if (intent == null) {
             return false;
         }
         String countdownText = intent.getStringExtra(EXTRA_COUNTDOWN);
         countdown = countdownText == null ? "" : countdownText;
+        String reasonText = intent.getStringExtra(EXTRA_COUNTDOWN_REASON);
+        countdownReason = reasonText == null ? "" : reasonText;
+        boolean tick = !isBlank(countdown);
+        if (countdownText != null || intent.hasExtra(EXTRA_STATE) || intent.hasExtra(EXTRA_SUBSTEP)
+                || intent.hasExtra(EXTRA_DIALOG)) {
+            clearSlowRestart();
+        }
+        if (tick) {
+            slowRestartHandler.postDelayed(slowRestart, SLOW_RESTART_MS);
+        }
         String value = intent.getStringExtra(EXTRA_STATE);
         if (value != null) {
-            if (!applyStateJson(value)) {
-                return false;
+            String merged = mergeState(value);
+            boolean changed = merged != null && applyStateJson(merged);
+            if (changed) {
+                storeState(merged, intent.getLongExtra(EXTRA_RECEIVED, System.currentTimeMillis()));
             }
-            storeState(value, intent.getLongExtra(EXTRA_RECEIVED, System.currentTimeMillis()));
-            return true;
+            applyDialog(intent, error);
+            return changed;
         }
         String substep = intent.getStringExtra(EXTRA_SUBSTEP);
         if (substep != null) {
+            applyDialog(intent, "");
             return applySubstep(substep, intent.getStringExtra(EXTRA_SUBSTATE));
         }
         if (countdownText != null && contentShown) {
+            applyDialog(intent, "");
             return false;
         }
+        applyDialog(intent, "");
         return restoreStoredState();
     }
 
-    // Reads one state JSON string into what the screen shows.
+    // A state may leave out the whole item list, which keeps the checklist on screen; an error
+    // fails the item that was running, and that mark is stored with the state.
+    private String mergeState(String value) {
+        try {
+            JSONObject root = new JSONObject(value);
+            boolean changed = false;
+            if (root.optJSONArray("groups") == null) {
+                JSONArray kept = storedGroups();
+                if (kept != null) {
+                    root.put("groups", kept);
+                    changed = true;
+                }
+            }
+            if (!stringValue(root, "error").isEmpty() && failActiveItem(root)) {
+                changed = true;
+            }
+            return changed ? root.toString() : value;
+        } catch (JSONException parseError) {
+            Log.w(TAG, "ignoring malformed setup state", parseError);
+            return null;
+        }
+    }
+
+    // The item list of the state the screen last showed, which is the one a state that leaves its
+    // own list out keeps.
+    private JSONArray storedGroups() {
+        StoredState stored = readStoredState(this);
+        if (stored == null) {
+            return null;
+        }
+        try {
+            return new JSONObject(stored.json).optJSONArray("groups");
+        } catch (JSONException unreadable) {
+            Log.w(TAG, "cannot read the stored setup state", unreadable);
+            return null;
+        }
+    }
+
+    private static boolean failActiveItem(JSONObject root) throws JSONException {
+        JSONArray groupArray = root.optJSONArray("groups");
+        if (groupArray == null) {
+            return false;
+        }
+        for (int groupIndex = 0; groupIndex < groupArray.length(); groupIndex++) {
+            JSONObject groupObject = groupArray.optJSONObject(groupIndex);
+            if (groupObject == null) {
+                continue;
+            }
+            JSONArray itemArray = groupObject.optJSONArray("items");
+            if (itemArray == null) {
+                continue;
+            }
+            for (int itemIndex = 0; itemIndex < itemArray.length(); itemIndex++) {
+                JSONObject itemObject = itemArray.optJSONObject(itemIndex);
+                if (itemObject == null || !"active".equals(stringValue(itemObject, "state"))) {
+                    continue;
+                }
+                itemObject.put("state", "failed");
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Reads one state JSON string into what the screen shows; a state with no item list keeps the
+    // checklist that is already on screen.
     private boolean applyStateJson(String value) {
         try {
             JSONObject root = new JSONObject(value);
             String stateTitle = stringValue(root, "title");
             title = stateTitle.isEmpty() ? DEFAULT_TITLE : stateTitle;
-            groups = parseGroups(root);
+            if (root.optJSONArray("groups") != null) {
+                groups = parseGroups(root);
+            }
             detail = stringValue(root, "detail");
             error = stringValue(root, "error");
             finished = root.optBoolean("finished", false);
@@ -216,6 +337,7 @@ public final class SetupActivity extends Activity {
         try {
             JSONObject root = new JSONObject(stored.json);
             if (!setItemState(root, text, substate)) {
+                Log.w(TAG, "the substep named no item: " + text);
                 return false;
             }
             String merged = root.toString();
@@ -315,7 +437,9 @@ public final class SetupActivity extends Activity {
             String text = stringValue(itemObject, "text");
             if (!text.isEmpty()) {
                 items.add(new Item(
-                        text, itemState(stringValue(itemObject, "state"))));
+                        text,
+                        stringValue(itemObject, "detail"),
+                        itemState(stringValue(itemObject, "state"))));
             }
         }
         return items;
@@ -326,7 +450,7 @@ public final class SetupActivity extends Activity {
         return state < 0 ? STATE_PENDING : state;
     }
 
-    // The state a name stands for, or -1 when it is not one of the four state names.
+    // The state a name stands for, or -1 when it is not one of the five state names.
     private static int namedState(String value) {
         if ("done".equals(value)) {
             return STATE_DONE;
@@ -336,6 +460,9 @@ public final class SetupActivity extends Activity {
         }
         if ("failed".equals(value)) {
             return STATE_FAILED;
+        }
+        if ("skipped".equals(value)) {
+            return STATE_SKIPPED;
         }
         if ("pending".equals(value)) {
             return STATE_PENDING;
@@ -360,14 +487,30 @@ public final class SetupActivity extends Activity {
             params.topMargin = dp(20);
             groupList.addView(createGroupView(group), params);
         }
-        detailView.setText(detail);
-        detailView.setVisibility(isBlank(detail) ? View.GONE : View.VISIBLE);
+        String shownDetail = activeItemDetail();
+        if (shownDetail.isEmpty()) {
+            shownDetail = detail;
+        }
+        detailView.setText(shownDetail);
+        detailView.setVisibility(isBlank(shownDetail) ? View.GONE : View.VISIBLE);
         renderCountdown();
         errorMessage.setText(error);
         errorBanner.setVisibility(isBlank(error) ? View.GONE : View.VISIBLE);
         boolean running = !finished && isBlank(error);
         runningWarning.setVisibility(running ? View.VISIBLE : View.GONE);
         keepCurrentStepInView();
+    }
+
+    // The detail of the item the run is on, which the screen shows in place of the state's own.
+    private String activeItemDetail() {
+        for (Group group : groups) {
+            for (Item item : group.items) {
+                if (item.state == STATE_ACTIVE) {
+                    return item.detail;
+                }
+            }
+        }
+        return "";
     }
 
     // Scrolls the checklist until the running step, or the failed one when none is running, is in
@@ -389,12 +532,22 @@ public final class SetupActivity extends Activity {
                 });
     }
 
-    // The countdown panel: the text before the first number, and that number large below it.
+    // The countdown panel: the text before the first number, that number large below it, and the
+    // reason under it; a restart that has taken too long replaces all three with the message.
     private void renderCountdown() {
         if (isBlank(countdown)) {
             countdownPanel.setVisibility(View.GONE);
             return;
         }
+        if (slowRestartShown) {
+            countdownLabel.setVisibility(View.GONE);
+            countdownNumber.setVisibility(View.GONE);
+            countdownReasonView.setVisibility(View.GONE);
+            countdownNotice.setVisibility(View.VISIBLE);
+            countdownPanel.setVisibility(View.VISIBLE);
+            return;
+        }
+        countdownNotice.setVisibility(View.GONE);
         int first = firstDigit(countdown);
         if (first < 0) {
             countdownLabel.setText(countdown);
@@ -411,7 +564,14 @@ public final class SetupActivity extends Activity {
             countdownNumber.setText(countdown.substring(first, last));
             countdownNumber.setVisibility(View.VISIBLE);
         }
+        countdownReasonView.setText(countdownReason);
+        countdownReasonView.setVisibility(isBlank(countdownReason) ? View.GONE : View.VISIBLE);
         countdownPanel.setVisibility(View.VISIBLE);
+    }
+
+    private void clearSlowRestart() {
+        slowRestartHandler.removeCallbacks(slowRestart);
+        slowRestartShown = false;
     }
 
     // The index of the first digit, or -1 when the text has none.
@@ -523,6 +683,25 @@ public final class SetupActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         numberParams.topMargin = dp(12);
         panel.addView(countdownNumber, numberParams);
+
+        countdownReasonView = new TextView(this);
+        countdownReasonView.setTextColor(COLOR_DETAIL);
+        countdownReasonView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+        countdownReasonView.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams reasonParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        reasonParams.topMargin = dp(16);
+        panel.addView(countdownReasonView, reasonParams);
+
+        countdownNotice = new TextView(this);
+        countdownNotice.setText(SLOW_RESTART_MESSAGE);
+        countdownNotice.setTextColor(COLOR_TITLE);
+        countdownNotice.setTextSize(TypedValue.COMPLEX_UNIT_SP, 32);
+        countdownNotice.setGravity(Gravity.CENTER);
+        panel.addView(countdownNotice, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
         return panel;
     }
 
@@ -575,6 +754,9 @@ public final class SetupActivity extends Activity {
         if (item.state == STATE_ACTIVE) {
             text.setTypeface(Typeface.DEFAULT_BOLD);
         }
+        if (item.state == STATE_SKIPPED) {
+            text.setPaintFlags(text.getPaintFlags() | Paint.STRIKE_THRU_TEXT_FLAG);
+        }
         row.addView(text, new LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         if (item.state == STATE_ACTIVE) {
@@ -609,6 +791,9 @@ public final class SetupActivity extends Activity {
         if (state == STATE_FAILED) {
             return "\u2715";
         }
+        if (state == STATE_SKIPPED) {
+            return "\u2013";
+        }
         return "\u2022";
     }
 
@@ -633,7 +818,7 @@ public final class SetupActivity extends Activity {
             if (item.state == STATE_FAILED) {
                 anyFailed = true;
             }
-            if (item.state != STATE_DONE) {
+            if (item.state != STATE_DONE && item.state != STATE_SKIPPED) {
                 allDone = false;
             }
         }
@@ -694,6 +879,71 @@ public final class SetupActivity extends Activity {
         hintParams.topMargin = dp(6);
         banner.addView(hint, hintParams);
         return banner;
+    }
+
+    // A state that reports an error clears the needs-internet dialog; a dialog extra shows or
+    // clears it, and any other value leaves it alone.
+    private void applyDialog(Intent intent, String error) {
+        if (!isBlank(error)) {
+            dismissNeedsInternetDialog();
+        }
+        String dialog = intent.getStringExtra(EXTRA_DIALOG);
+        if ("needs_internet".equals(dialog)) {
+            showNeedsInternetDialog(intent.getStringExtra(EXTRA_DIALOG_TOKEN));
+        } else if ("none".equals(dialog)) {
+            dismissNeedsInternetDialog();
+        }
+    }
+
+    private void showNeedsInternetDialog(String token) {
+        dismissNeedsInternetDialog();
+        dialogToken = token == null ? "" : token;
+        AlertDialog.Builder builder =
+                new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Light_Dialog_Alert);
+        builder.setMessage("This step requires an internet connection.");
+        builder.setCancelable(false);
+        builder.setPositiveButton("Open settings", new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                openPortalSettings();
+                Log.i(TAG, "DIALOG_RESULT token=" + dialogToken + " action=settings");
+            }
+        });
+        builder.setNegativeButton("Cancel", new DialogInterface.OnClickListener() {
+            @Override
+            public void onClick(DialogInterface dialog, int which) {
+                Log.i(TAG, "DIALOG_RESULT token=" + dialogToken + " action=cancel");
+            }
+        });
+        final AlertDialog dialog = builder.create();
+        dialog.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface dismissed) {
+                if (needsInternetDialog == dialog) {
+                    needsInternetDialog = null;
+                }
+            }
+        });
+        needsInternetDialog = dialog;
+        dialog.show();
+    }
+
+    private void dismissNeedsInternetDialog() {
+        if (needsInternetDialog != null) {
+            needsInternetDialog.dismiss();
+        }
+    }
+
+    private void openPortalSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS));
+        } catch (ActivityNotFoundException missing) {
+            try {
+                startActivity(new Intent(Settings.ACTION_SETTINGS));
+            } catch (ActivityNotFoundException error) {
+                Log.w(TAG, "could not open the Portal's settings app", error);
+            }
+        }
     }
 
     private void enterImmersiveMode() {
