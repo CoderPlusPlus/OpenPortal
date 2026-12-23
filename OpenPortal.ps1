@@ -301,6 +301,17 @@ function Invoke-Phase1 {
         return
     }
 
+    # This phase needs the Portal on Wi-Fi: the recovery channel it sets up rides on the
+    # Wi-Fi address, and the check after the run needs that address too. A Portal with no
+    # address is stopped here, with the question put on its own screen.
+    if (-not (Get-PortalIp)) {
+        if (-not (Show-PortalNeedsWifi)) {
+            throw ("The run was stopped: this step needs the Portal on a Wi-Fi network. " +
+                   "Join a Wi-Fi network on the Portal, then run the script again.")
+        }
+        $script:PortalIp = $null
+    }
+
     # This launcher always uses the prebuilt payloads; the provisioner is passed
     # --skip-build below.
     Assert-BuildOutputs
@@ -745,6 +756,7 @@ function Invoke-Phase5 {
         -Invalid "Invalid key, please type [Y] to install Facebook Messenger on the Portal now or [N] to skip this step."
     if (-not $doInstall) {
         Write-Ok "Skipping the Messenger install.  The patch is applied, so you can install Messenger from the Play Store any time."
+        Set-SetupScreenStep -Phase 5 -Key "install" -State "skipped"
         return
     }
 
@@ -913,7 +925,7 @@ function Invoke-OtaGuardSetup {
         -Invalid "Invalid key, please type [Y] to block Meta's OTA updates now or [N] to leave the updates alone."
     if (-not $doBlock) {
         $script:OtaGuardDeclined = $true
-        Settle-SetupScreenPhase 6
+        Settle-SetupScreenPhase 6 -Skipped
         if (Test-OtaGuardBlocking) {
             Write-Ok "You chose not to change the OTA guard.  It is still blocking Meta's updates."
             $script:OtaGuardBlocked = $true
@@ -1038,6 +1050,7 @@ function Invoke-Phase7 {
             Write-Ok "Skipping.  Meta's OTA updates are not fully blocked by the DNS guard."
             $script:OtaGuardBlocked = $false
         }
+        Set-SetupScreenStep -Phase 7 -Key "allow" -State "skipped"
         return
     }
 
@@ -1194,7 +1207,9 @@ $ScreenText = @{
         @{ Key = "enable";  Text = "Turn the block on";     Detail = "If the Portal asks to allow a VPN connection, tap Allow." }
         @{ Key = "check";   Text = "Check it is blocking";  Detail = "The Portal must stop resolving Meta's update name." }
     ) }
-    7 = @{ Text = "Allowing Meta's firmware updates again"; Detail = "This step is quick." }
+    7 = @{ Steps = @(
+        @{ Key = "allow"; Text = "Allowing Meta's firmware updates again"; Detail = "This step is quick." }
+    ) }
 }
 
 $wanted = @{}

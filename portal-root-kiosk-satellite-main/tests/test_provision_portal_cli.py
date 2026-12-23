@@ -23,6 +23,7 @@ from provision_portal import (  # noqa: E402
     COREPATTERN_ARMED_MARKER,
     KIOSK_RELEASE_DOWNLOAD_PREFIX,
     REMOTE_WIPE_COMPONENTS,
+    SCREEN_COUNTDOWN_SECONDS,
     SCREEN_STEPS,
     PortalProvisioner,
     ProvisionError,
@@ -3081,6 +3082,14 @@ class ScreenChecklistCliTest(unittest.TestCase):
             if target.key == "portal-plus-aloha-1041552900018050"
         )
 
+    @staticmethod
+    def address_discovery_target():
+        return next(
+            target
+            for target in TARGETS
+            if target.key == "portal-10-omni-3051355900018050"
+        )
+
     def started(
         self, directory: pathlib.Path, **options: object
     ) -> PortalProvisioner:
@@ -3094,6 +3103,19 @@ class ScreenChecklistCliTest(unittest.TestCase):
 
     def commands(self, adb_run) -> list[list[str]]:
         return [entry.args[0] for entry in adb_run.call_args_list]
+
+    def needs_wifi_dialog_body(self) -> str:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Show-PortalNeedsWifi \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no needs-wifi dialog function")
+        return body.group(1)
 
     def test_flag_parses_and_asks_for_no_device_action(self) -> None:
         with mock.patch.object(
@@ -3151,11 +3173,58 @@ class ScreenChecklistCliTest(unittest.TestCase):
                     ["shell", f"{self.START} --es countdown 'Rebooting in 3...'"],
                     ["shell", f"{self.START} --es countdown 'Rebooting in 2...'"],
                     ["shell", f"{self.START} --es countdown 'Rebooting in 1...'"],
+                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
                     ["reboot"],
+                    ["get-state"],
                 ],
             )
             self.assertEqual(
                 [entry.args[0] for entry in sleep.call_args_list], [1, 1, 1]
+            )
+
+    def test_the_countdown_carries_its_reason_and_the_given_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+            with (
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess([], 0, ""),
+                ) as adb_run,
+                mock.patch("provision_portal.time.sleep") as sleep,
+            ):
+                provisioner.reboot_device(reason="Loading the exploit", seconds=4)
+
+            self.assertEqual(
+                self.commands(adb_run),
+                [
+                    [
+                        "shell",
+                        f"{self.START} --es countdown 'Rebooting in 4...' "
+                        "--es countdownreason 'Loading the exploit'",
+                    ],
+                    [
+                        "shell",
+                        f"{self.START} --es countdown 'Rebooting in 3...' "
+                        "--es countdownreason 'Loading the exploit'",
+                    ],
+                    [
+                        "shell",
+                        f"{self.START} --es countdown 'Rebooting in 2...' "
+                        "--es countdownreason 'Loading the exploit'",
+                    ],
+                    [
+                        "shell",
+                        f"{self.START} --es countdown 'Rebooting in 1...' "
+                        "--es countdownreason 'Loading the exploit'",
+                    ],
+                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                    ["reboot"],
+                    ["get-state"],
+                ],
+            )
+            self.assertEqual(
+                [entry.args[0] for entry in sleep.call_args_list], [1, 1, 1, 1]
             )
 
     def test_without_the_flag_only_the_restart_is_sent(self) -> None:
@@ -3177,9 +3246,222 @@ class ScreenChecklistCliTest(unittest.TestCase):
                 provisioner.reboot_device()
 
             self.assertEqual(
-                self.commands(adb_run), [["reboot"]]
+                self.commands(adb_run),
+                [
+                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                    ["reboot"],
+                    ["get-state"],
+                ],
             )
             sleep.assert_not_called()
+
+    def test_a_restart_that_lands_is_not_sent_again(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+            boot_id = [self.BOOT_BEFORE]
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments == ["reboot"]:
+                    boot_id[0] = self.BOOT_AFTER
+                    return subprocess.CompletedProcess(arguments, 0, "")
+                if arguments == ["get-state"]:
+                    return subprocess.CompletedProcess(arguments, 0, "device\n")
+                return subprocess.CompletedProcess(
+                    arguments, 0, boot_id[0] + "\n"
+                )
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run) as adb,
+                mock.patch("provision_portal.time.sleep"),
+            ):
+                provisioner.reboot_device()
+
+            commands = self.commands(adb)
+            self.assertEqual(commands.count(["reboot"]), 1)
+            self.assertEqual(
+                commands[-3:],
+                [
+                    ["reboot"],
+                    ["get-state"],
+                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                ],
+            )
+
+    def test_a_restart_the_portal_missed_is_sent_again(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+            restarts = 0
+
+            def adb_run(arguments, timeout=None, check=False):
+                nonlocal restarts
+                if arguments == ["reboot"]:
+                    restarts += 1
+                    return subprocess.CompletedProcess(arguments, 0, "")
+                if arguments == ["get-state"]:
+                    if restarts >= 2:
+                        return subprocess.CompletedProcess(
+                            arguments, 1, "error: device not found\n"
+                        )
+                    return subprocess.CompletedProcess(arguments, 0, "device\n")
+                return subprocess.CompletedProcess(
+                    arguments, 0, self.BOOT_BEFORE + "\n"
+                )
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch("provision_portal.time.sleep"),
+            ):
+                provisioner.reboot_device(down_wait_seconds=0)
+
+            self.assertEqual(restarts, 2)
+
+    def test_a_restart_that_never_reached_the_portal_is_sent_again(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+            restarts = 0
+            link_down = False
+            boot_id = [self.BOOT_BEFORE]
+
+            def adb_run(arguments, timeout=None, check=False):
+                nonlocal restarts, link_down
+                if arguments == ["reboot"]:
+                    restarts += 1
+                    if restarts == 1:
+                        link_down = True
+                        return subprocess.CompletedProcess(
+                            arguments, 1, "error: device not found\n"
+                        )
+                    boot_id[0] = self.BOOT_AFTER
+                    return subprocess.CompletedProcess(arguments, 0, "")
+                if arguments == ["get-state"]:
+                    if link_down:
+                        link_down = False
+                        return subprocess.CompletedProcess(
+                            arguments, 1, "error: device not found\n"
+                        )
+                    return subprocess.CompletedProcess(arguments, 0, "device\n")
+                return subprocess.CompletedProcess(arguments, 0, boot_id[0] + "\n")
+
+            output = io.StringIO()
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run) as adb,
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.reboot_device()
+
+            self.assertEqual(self.commands(adb).count(["reboot"]), 2)
+            self.assertIn("REBOOT_RETRY attempt=1", output.getvalue())
+
+    def test_a_restart_that_lands_without_an_acknowledgement_is_not_sent_again(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+            link_down = False
+            boot_id = [self.BOOT_BEFORE]
+
+            def adb_run(arguments, timeout=None, check=False):
+                nonlocal link_down
+                if arguments == ["reboot"]:
+                    link_down = True
+                    boot_id[0] = self.BOOT_AFTER
+                    return subprocess.CompletedProcess(
+                        arguments, 1, "error: closed\n"
+                    )
+                if arguments == ["get-state"]:
+                    if link_down:
+                        link_down = False
+                        return subprocess.CompletedProcess(
+                            arguments, 1, "error: device not found\n"
+                        )
+                    return subprocess.CompletedProcess(arguments, 0, "device\n")
+                return subprocess.CompletedProcess(arguments, 0, boot_id[0] + "\n")
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run) as adb,
+                mock.patch("provision_portal.time.sleep"),
+            ):
+                provisioner.reboot_device()
+
+            self.assertEqual(self.commands(adb).count(["reboot"]), 1)
+
+    def test_a_lost_tcp_link_is_reconnected_before_the_restart_is_sent_again(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary)
+            )
+            restarts = 0
+            link_down = False
+            boot_id = [self.BOOT_BEFORE]
+
+            def fake_run(arguments, timeout=None, check=False):
+                nonlocal restarts, link_down
+                if arguments == ["adb", "connect", "192.0.2.1:5555"]:
+                    link_down = False
+                    return subprocess.CompletedProcess(arguments, 0, "")
+                command = arguments[3:]
+                if command == ["reboot"]:
+                    restarts += 1
+                    if restarts == 1:
+                        link_down = True
+                        return subprocess.CompletedProcess(
+                            arguments, 1, "error: device not found\n"
+                        )
+                    boot_id[0] = self.BOOT_AFTER
+                    return subprocess.CompletedProcess(arguments, 0, "")
+                if command == ["get-state"]:
+                    if link_down:
+                        return subprocess.CompletedProcess(
+                            arguments, 1, "error: device not found\n"
+                        )
+                    return subprocess.CompletedProcess(arguments, 0, "device\n")
+                return subprocess.CompletedProcess(arguments, 0, boot_id[0] + "\n")
+
+            with (
+                mock.patch.object(provisioner, "run", side_effect=fake_run) as run,
+                mock.patch("provision_portal.time.sleep"),
+            ):
+                provisioner.reboot_device()
+
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(
+                len(
+                    [
+                        command
+                        for command in commands
+                        if command[3:] == ["reboot"]
+                    ]
+                ),
+                2,
+            )
+            self.assertIn(["adb", "connect", "192.0.2.1:5555"], commands)
+
+    def test_a_portal_that_never_goes_down_ends_with_the_power_button_error(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments == ["get-state"]:
+                    return subprocess.CompletedProcess(arguments, 0, "device\n")
+                return subprocess.CompletedProcess(
+                    arguments, 0, self.BOOT_BEFORE + "\n"
+                )
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run) as adb,
+                mock.patch("provision_portal.time.sleep"),
+            ):
+                with self.assertRaises(ProvisionError) as raised:
+                    provisioner.reboot_device(down_wait_seconds=0)
+
+            self.assertEqual(self.commands(adb).count(["reboot"]), 3)
+            self.assertIn("did not restart", str(raised.exception))
+            self.assertIn("power button", str(raised.exception))
 
     def test_the_steps_are_ticked_by_their_exact_names(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -3252,7 +3534,9 @@ class ScreenChecklistCliTest(unittest.TestCase):
                     ["shell", f"{self.START} --es countdown 'Rebooting in 3...'"],
                     ["shell", f"{self.START} --es countdown 'Rebooting in 2...'"],
                     ["shell", f"{self.START} --es countdown 'Rebooting in 1...'"],
+                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
                     ["reboot"],
+                    ["get-state"],
                 ],
             )
 
@@ -3290,7 +3574,8 @@ class ScreenChecklistCliTest(unittest.TestCase):
                 [command for command in commands if "substep" in " ".join(command)],
                 commands,
             )
-            self.assertEqual(commands[-1], ["reboot"])
+            self.assertEqual(commands[-1], ["get-state"])
+            self.assertEqual(commands[-2], ["reboot"])
             self.assertEqual(
                 len(
                     [
@@ -3345,12 +3630,84 @@ class ScreenChecklistCliTest(unittest.TestCase):
                     if "countdown" in " ".join(command)
                 ],
                 [
-                    ["shell", f"{self.START} --es countdown 'Rebooting in 3...'"],
-                    ["shell", f"{self.START} --es countdown 'Rebooting in 2...'"],
-                    ["shell", f"{self.START} --es countdown 'Rebooting in 1...'"],
+                    [
+                        "shell",
+                        f"{self.START} --es countdown "
+                        f"'Rebooting in {remaining}...' "
+                        "--es countdownreason 'Applying the changes'",
+                    ]
+                    for remaining in range(10, 0, -1)
                 ],
             )
-            self.assertEqual(commands[-1], ["reboot"])
+            self.assertEqual(commands.count(["reboot"]), 1)
+
+    def test_the_ghostlock_cleanup_restart_carries_its_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary), debloat=True, block_remote_wipe=True
+            )
+            provisioner.target = next(
+                target
+                for target in TARGETS
+                if target.key == "portal-go-terry-5051355900018050"
+            )
+            real_popen = subprocess.Popen
+            script = (
+                "import sys\n"
+                "sys.stdout.write('provision actions complete ok=1\\n')\n"
+                "sys.stdout.flush()\n"
+            )
+            action_processes: list[subprocess.Popen[bytes]] = []
+
+            def action_process(
+                *args: object, **kwargs: object
+            ) -> subprocess.Popen[bytes]:
+                process = real_popen(
+                    [sys.executable, "-c", script],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    bufsize=0,
+                )
+                action_processes.append(process)
+                return process
+
+            with (
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess([], 0, ""),
+                ) as adb,
+                mock.patch(
+                    "provision_portal.subprocess.Popen",
+                    side_effect=action_process,
+                ),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+            ):
+                self.assertTrue(provisioner.exploit(0x1000, 0x2000, 1))
+            for process in action_processes:
+                assert process.stdout is not None
+                process.stdout.close()
+
+            commands = self.commands(adb)
+            countdowns = [
+                command
+                for command in commands
+                if "countdown" in " ".join(command)
+            ]
+            self.assertEqual(
+                countdowns,
+                [
+                    [
+                        "shell",
+                        f"{self.START} --es countdown "
+                        f"'Rebooting in {remaining}...' "
+                        "--es countdownreason 'Applying the changes'",
+                    ]
+                    for remaining in range(10, 0, -1)
+                ],
+            )
+            self.assertEqual(commands.count(["reboot"]), 1)
 
     def test_every_nested_run_inherits_the_screen_package(self) -> None:
         source = (ROOT / "tools/provision_portal.py").read_text(
@@ -3489,10 +3846,12 @@ class ScreenChecklistCliTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             provisioner = self.started(pathlib.Path(temporary))
             steps: list[str | None] = []
+            countdowns: list[tuple[str, int]] = []
             boot = ["boot-0"]
 
-            def reboot(step=None):
+            def reboot(step=None, reason="", seconds=SCREEN_COUNTDOWN_SECONDS):
                 steps.append(step)
+                countdowns.append((reason, seconds))
                 before = boot[0]
                 boot[0] = f"boot-{len(steps)}"
                 return (before, boot[0])
@@ -3508,9 +3867,176 @@ class ScreenChecklistCliTest(unittest.TestCase):
                     steps,
                     ["Verification boot #1", "Verification boot #2"],
                 )
+                self.assertEqual(
+                    countdowns,
+                    [("Checking the changes stick", 10)] * 2,
+                )
                 steps.clear()
+                countdowns.clear()
                 provisioner.verify_across_two_reboots(first_boot=boot[0])
                 self.assertEqual(steps, ["Verification boot #1"])
+                self.assertEqual(
+                    countdowns,
+                    [("Checking the changes stick", 10)],
+                )
+
+    def test_the_verification_restarts_keep_the_short_countdown_when_steps_are_owned(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary), screen_steps=True
+            )
+            countdowns: list[tuple[str, int]] = []
+            boot = ["boot-0"]
+
+            def reboot(step=None, reason="", seconds=SCREEN_COUNTDOWN_SECONDS):
+                countdowns.append((reason, seconds))
+                before = boot[0]
+                boot[0] = f"boot-{len(countdowns)}"
+                return (before, boot[0])
+
+            with (
+                mock.patch.object(provisioner, "reboot", side_effect=reboot),
+                mock.patch.object(provisioner, "verify_requested_state"),
+                mock.patch.object(provisioner, "write_state"),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+            ):
+                provisioner.verify_across_two_reboots()
+
+            self.assertEqual(countdowns, [("", 3), ("", 3)])
+
+    def test_the_clean_boot_before_an_attempt_carries_its_reason(self) -> None:
+        cases = (
+            (
+                {"permission_grants": True},
+                "Loading the exploit. The Portal will restart twice.",
+            ),
+            ({"ota_prep": True}, "Loading the exploit"),
+            (
+                {"permission_grants": True, "screen_steps": True},
+                "Loading the exploit",
+            ),
+        )
+        for options, expected_reason in cases:
+            with self.subTest(options=options):
+                with tempfile.TemporaryDirectory() as temporary:
+                    provisioner = self.started(pathlib.Path(temporary), **options)
+                    target = self.corepattern_target()
+                    boot_id = "11111111-1111-1111-1111-111111111111"
+                    output = io.StringIO()
+                    with (
+                        mock.patch.object(provisioner, "connect"),
+                        mock.patch.object(
+                            provisioner, "verify_target", return_value=target
+                        ),
+                        mock.patch.object(
+                            provisioner,
+                            "adb_run",
+                            return_value=subprocess.CompletedProcess(
+                                [], 1, boot_id + "\n"
+                            ),
+                        ),
+                        mock.patch.object(provisioner, "stage"),
+                        mock.patch("provision_portal.build"),
+                        mock.patch.object(
+                            provisioner, "corepattern_exploit", return_value=True
+                        ),
+                        mock.patch.object(provisioner, "write_state"),
+                        mock.patch.object(provisioner, "reboot") as reboot,
+                        mock.patch.object(
+                            provisioner,
+                            "connect_after_reboot",
+                            return_value=boot_id,
+                        ),
+                        mock.patch.object(
+                            provisioner, "verify_across_two_reboots"
+                        ),
+                        mock.patch.dict(os.environ),
+                        mock.patch("provision_portal.time.sleep"),
+                        mock.patch.object(sys, "stdout", output),
+                    ):
+                        os.environ.pop("PORTAL_SKIP_CLEAN_BOOT", None)
+                        reboot.return_value = (boot_id, boot_id)
+                        provisioner.target = target
+                        provisioner.provision()
+
+                reboot.assert_called_once()
+                self.assertEqual(
+                    reboot.call_args.kwargs,
+                    {"reason": expected_reason, "seconds": 10},
+                )
+
+    def test_the_clean_boot_reason_counts_the_restarts_the_run_makes(self) -> None:
+        cases = (
+            (
+                {"permission_grants": True},
+                "Loading the exploit. The Portal will restart twice.",
+            ),
+            (
+                {"persistent_wireless_adb": True},
+                "Loading the exploit. The Portal will restart three times.",
+            ),
+            ({"ota_prep": True}, "Loading the exploit"),
+            ({"screen_steps": True}, "Loading the exploit"),
+        )
+        for options, expected_reason in cases:
+            with self.subTest(options=options):
+                with tempfile.TemporaryDirectory() as temporary:
+                    provisioner = self.started(pathlib.Path(temporary), **options)
+                    self.assertEqual(
+                        provisioner.clean_boot_countdown_reason(), expected_reason
+                    )
+
+    def test_the_address_discovery_retry_restart_carries_its_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary), permission_grants=True, skip_build=True
+            )
+            target = self.address_discovery_target()
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            output = io.StringIO()
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments == ["shell", "cat", "/proc/sys/kernel/random/boot_id"]:
+                    return subprocess.CompletedProcess(arguments, 0, boot_id + "\n")
+                return subprocess.CompletedProcess(arguments, 1, "")
+
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(provisioner, "stage"),
+                mock.patch.object(provisioner, "prepare_exploit_sentinel"),
+                mock.patch.object(provisioner, "uninstall_exploit_sentinel"),
+                mock.patch.object(
+                    provisioner,
+                    "kaslr_base",
+                    side_effect=ProvisionError("the capture did not land"),
+                ),
+                mock.patch.object(provisioner, "reboot") as reboot,
+                mock.patch.dict(os.environ, {"PORTAL_SKIP_CLEAN_BOOT": "1"}),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                reboot.return_value = (boot_id, boot_id)
+                provisioner.target = target
+                with self.assertRaisesRegex(
+                    ProvisionError, "provisioning failed after 1 attempts"
+                ):
+                    provisioner.provision()
+
+            reboot.assert_called_once()
+            self.assertIn(
+                "ADDRESS_DISCOVERY_REBOOT reason=unusable-capture",
+                output.getvalue(),
+            )
+            self.assertEqual(
+                reboot.call_args.kwargs,
+                {"reason": "Reading the kernel addresses again", "seconds": 10},
+            )
 
     def test_the_pc_scripts_carry_the_same_four_step_names(self) -> None:
         tools = ROOT.parent / "tools/OpenPortalTools.ps1"
@@ -3590,7 +4116,7 @@ class ScreenChecklistCliTest(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             defined = self.step_table_keys(text)
             self.assertTrue(defined, str(path))
-            used = re.findall(r'-Phase (\d+) -Key "([^"]+)"', text)
+            used = re.findall(r'-Phase (\d+) -Key "([^"]*)"', text)
             self.assertTrue(used, str(path))
             for phase, key in used:
                 self.assertIn(key, defined.get(int(phase), set()), str(path))
@@ -3626,6 +4152,261 @@ class ScreenChecklistCliTest(unittest.TestCase):
                     r'(?<![\w$])Detail = (?:"|\$)',
                     f"{path}: {line.strip()}",
                 )
+
+    def test_the_helper_countdown_carries_a_reason_and_counts_from_the_given_seconds(
+        self,
+    ) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Show-SetupScreenCountdown \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no countdown function")
+        countdown = body.group(1)
+        self.assertRegex(countdown, r"\[int\]\$Seconds = 3")
+        self.assertRegex(
+            countdown, r"for \(\$n = \$Seconds; \$n -ge 1; \$n--\)"
+        )
+        self.assertIn("--es countdown '", countdown)
+        self.assertIn("--es countdownreason '", countdown)
+
+    def test_the_failure_send_keeps_the_title_and_leaves_the_items_alone(
+        self,
+    ) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Show-SetupScreenFailure \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no failure function")
+        failure = body.group(1)
+        self.assertIn("$script:SetupScreenTitle", failure)
+        self.assertIn('"error":', failure)
+        self.assertNotIn("groups", failure)
+        self.assertNotIn("failed", failure)
+        self.assertNotIn("Update-SetupScreen", failure)
+
+    def test_the_item_list_carries_each_steps_own_detail(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Update-SetupScreen \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no state update function")
+        items = re.search(
+            r"\$items = @\(\)(.*?)\$finishedText", body.group(1), re.S
+        )
+        if not items:
+            self.fail("the state update builds no item list")
+        self.assertIn('"detail":', items.group(1))
+        self.assertIn(
+            "ConvertTo-ScreenJsonString $step.Detail", items.group(1)
+        )
+
+    def test_a_phase_never_turns_a_skipped_step_into_done(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Complete-SetupScreenPhase \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no phase completion function")
+        self.assertIn('-ne "skipped"', body.group(1))
+
+    def test_a_phase_can_be_settled_as_skipped(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Settle-SetupScreenPhase \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no phase settle function")
+        settle = body.group(1)
+        self.assertIn("[switch]$Skipped", settle)
+        self.assertIn('"skipped"', settle)
+        self.assertIn('"done"', settle)
+
+    def test_the_declined_steps_are_marked_skipped(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        for decline, mark in (
+            (
+                r"if \(-not \$doBlock\) \{",
+                r"Settle-SetupScreenPhase 6 -Skipped",
+            ),
+            (
+                r"if \(-not \$doInstall\) \{",
+                r'Set-SetupScreenStep -Phase 5 -Key "install" -State "skipped"',
+            ),
+            (
+                r"if \(-not \$doAllow\) \{",
+                r'Set-SetupScreenStep -Phase 7 -Key "\w+" -State "skipped"',
+            ),
+        ):
+            with self.subTest(decline=decline):
+                branch = re.search(decline + r"(.*?)\n\s*return", text, re.S)
+                if not branch:
+                    self.fail(f"the launcher has no decline path: {decline}")
+                self.assertRegex(branch.group(1), mark, str(path))
+
+    def test_the_needs_internet_dialog_is_asked_for_and_answered(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        text = tools.read_text(encoding="utf-8")
+        self.assertIn("--es dialog needs_internet", text)
+        self.assertIn("--es dialogtoken '", text)
+        self.assertIn("--es dialog none", text)
+        self.assertIn("logcat -d -s PortalSetupScreen:I", text)
+        self.assertIn(
+            "DIALOG_RESULT token=$token action=(settings|cancel)", text
+        )
+        self.assertIn("Test-PortalWifiAddress", text)
+
+    def test_the_needs_internet_dialog_clears_on_the_portal_wifi_address(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Show-PortalNeedsWifi \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no needs-wifi dialog function")
+        dialog = body.group(1)
+        self.assertIn("Test-PortalWifiAddress", dialog)
+        self.assertNotIn("google.com", dialog)
+        self.assertNotIn("packet loss", dialog)
+
+    def test_the_needs_internet_dialog_leaves_the_portal_settings_screen_alone(
+        self,
+    ) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Show-PortalNeedsWifi \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no needs-wifi dialog function")
+        dialog = body.group(1)
+        self.assertIn("Test-PortalSettingsInFront", dialog)
+        # The address is still checked while the question is held back.
+        self.assertIn("Test-PortalWifiAddress", dialog)
+
+    def test_the_needs_internet_dialog_answer_wait_has_a_deadline(self) -> None:
+        dialog = self.needs_wifi_dialog_body()
+        answer_wait = re.search(r"\$answer = \"\"(.*?)\n        \}", dialog, re.S)
+        if not answer_wait:
+            self.fail("the helper has no wait for the answer")
+        wait = answer_wait.group(1)
+        self.assertIn("DIALOG_RESULT token=$token action=(settings|cancel)", wait)
+        self.assertIn("$answerDeadline = (Get-Date).AddSeconds(", wait)
+        timed_out = re.search(
+            r"elseif \(\(Get-Date\) -ge \$answerDeadline\) \{(.*?)\n            \}",
+            wait,
+            re.S,
+        )
+        if not timed_out:
+            self.fail("the answer wait has no deadline branch")
+        self.assertIn("throw", timed_out.group(1))
+        self.assertIn("did not answer the question", timed_out.group(1))
+
+    def test_the_needs_internet_dialog_reports_each_way_it_can_stop(self) -> None:
+        dialog = self.needs_wifi_dialog_body()
+        # Every stop that is not the user's own answer says what went wrong, so the
+        # caller's "join a Wi-Fi network" line is only used for the user's cancel.
+        self.assertIn("could not be put on its screen", dialog)
+        self.assertIn("stopped answering ADB", dialog)
+        self.assertIn("did not answer the question", dialog)
+        self.assertEqual(dialog.count("return $false"), 2)
+        self.assertNotIn("Join a Wi-Fi network on the Portal", dialog)
+
+    def test_the_launcher_asks_for_wifi_before_the_exploit_runs(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        live = text.index("Already at step 1")
+        asked = text.index("Show-PortalNeedsWifi", live)
+        self.assertLess(
+            asked, text.index("Invoke-Provisioner -PyArgs", asked), str(path)
+        )
+
+    def test_the_launcher_phase_one_gate_stops_with_the_network_it_needs(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        gate = re.search(r"if \(-not \(Get-PortalIp\)\) \{(.*?)\n    \}", text, re.S)
+        if not gate:
+            self.fail("the launcher has no phase 1 connection gate")
+        self.assertIn("Show-PortalNeedsWifi", gate.group(1))
+        self.assertIn("Wi-Fi network", gate.group(1))
+        self.assertNotIn("internet", gate.group(1))
+
+    def test_the_launcher_phase_one_gate_says_what_needs_the_wifi_address(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        comment = re.search(
+            r"((?:[ \t]*# .*\n)+)[ \t]*if \(-not \(Get-PortalIp\)\) \{",
+            path.read_text(encoding="utf-8"),
+        )
+        if not comment:
+            self.fail("the launcher has no phase 1 connection gate")
+        note = " ".join(
+            line.strip().lstrip("#").strip()
+            for line in comment.group(1).splitlines()
+        )
+        self.assertIn("recovery channel", note)
+        self.assertIn("the check after the run", note)
+        self.assertNotIn("exploit", note)
+
+    def test_the_revert_never_asks_the_portal_for_internet_before_the_download(
+        self,
+    ) -> None:
+        path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not path.is_file():
+            self.skipTest("the OTA revert script is not part of this checkout")
+        text = path.read_text(encoding="utf-8")
+        # The firmware comes from this PC over the local network, so the run must not
+        # gate the download on the Portal reaching the internet; the redirect check
+        # before the watch proves the Portal can reach the PC that serves it.
+        self.assertNotIn("Show-PortalNeedsInternet", text)
+        self.assertNotIn("Show-PortalNeedsWifi", text)
+        self.assertNotIn("Test-PortalInternet", text)
+        redirect = text.rindex(
+            "Wait-RedirectToPc -Target $pcAddress -TimeoutSeconds 60"
+        )
+        self.assertLess(
+            redirect,
+            text.index("Watch-OtaProgress -FirmwareBytes", redirect),
+            str(path),
+        )
 
     @staticmethod
     def step_table_keys(text: str) -> dict[int, set[str]]:

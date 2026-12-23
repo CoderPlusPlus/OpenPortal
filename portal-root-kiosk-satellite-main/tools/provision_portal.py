@@ -829,14 +829,19 @@ class PortalProvisioner:
         """Show the checklist again, without waiting for the boot broadcast."""
         self.screen_send()
 
-    def screen_countdown(self) -> None:
+    def screen_countdown(
+        self, reason: str = "", seconds: int = SCREEN_COUNTDOWN_SECONDS
+    ) -> None:
         """Count the Portal down to a restart this run is about to make."""
         if not self.screen_package:
             return
-        for remaining in range(SCREEN_COUNTDOWN_SECONDS, 0, -1):
+        for remaining in range(seconds, 0, -1):
             text = f"Rebooting in {remaining}..."
             print(text, flush=True)
-            self.screen_send(f"--es countdown '{text}'")
+            extras = f"--es countdown '{text}'"
+            if reason:
+                extras = f"{extras} --es countdownreason '{reason}'"
+            self.screen_send(extras)
             time.sleep(1)
 
     def screen_finish_steps(self) -> None:
@@ -853,16 +858,124 @@ class PortalProvisioner:
             if name not in self.screen_steps_done:
                 self.screen_step(name, "done")
 
-    def reboot_device(self) -> None:
-        """Restart the Portal, counting it down first when the checklist is live."""
-        self.screen_countdown()
-        try:
-            self.adb_run(["reboot"], timeout=8)
-        except ProvisionError:
-            # adbd can disappear before acknowledging a successful reboot.
-            pass
+    def clean_boot_countdown_reason(self) -> str:
+        """Say why the run makes the clean boot, and how many restarts the run makes."""
+        if self.screen_steps or self.ota_prep:
+            return "Loading the exploit"
+        if self.permission_grants:
+            return "Loading the exploit. The Portal will restart twice."
+        return "Loading the exploit. The Portal will restart three times."
 
-    def reboot(self, step: str | None = None) -> tuple[str, str]:
+    def reboot_device(
+        self,
+        reason: str = "",
+        seconds: int = SCREEN_COUNTDOWN_SECONDS,
+        down_wait_seconds: float = 30.0,
+        down_attempts: int = 3,
+    ) -> None:
+        """Restart the Portal, counting it down first and sending the command again if it stays up."""
+        self.screen_countdown(reason=reason, seconds=seconds)
+        before_boot_id = self.boot_id_or_empty()
+        for attempt in range(1, down_attempts + 1):
+            command_reached_portal = False
+            try:
+                result = self.adb_run(["reboot"], timeout=8)
+                command_reached_portal = result.returncode == 0
+            except ProvisionError:
+                # adbd can disappear before acknowledging a successful reboot.
+                pass
+            if self.wait_for_portal_down(
+                before_boot_id, down_wait_seconds, command_reached_portal
+            ):
+                return
+            if attempt < down_attempts:
+                print(
+                    f"REBOOT_RETRY attempt={attempt} "
+                    f"boot_id={before_boot_id or 'unknown'} "
+                    "the Portal did not restart; sending the command again",
+                    flush=True,
+                )
+        raise ProvisionError(
+            "The Portal did not restart: the restart command did not reach it. "
+            "Hold the Portal's power button to shut it down, then turn it back "
+            "on, and run this script again."
+        )
+
+    def boot_id_or_empty(self) -> str:
+        """Read the boot id, or return an empty string when it cannot be read."""
+        try:
+            result = self.adb_run(
+                ["shell", "cat", "/proc/sys/kernel/random/boot_id"], timeout=5
+            )
+        except ProvisionError:
+            return ""
+        value = result.stdout.strip()
+        if result.returncode == 0 and re.fullmatch(r"[0-9a-fA-F-]{36}", value):
+            return value
+        return ""
+
+    def wait_for_portal_down(
+        self,
+        before_boot_id: str,
+        wait_seconds: float,
+        command_reached_portal: bool,
+    ) -> bool:
+        """Wait for the Portal to stop answering ADB or to report a new boot id.
+
+        A restart the Portal accepted shows up as ADB going quiet, so the caller
+        is told straight away. When the command never reached the Portal, a
+        quiet link proves nothing, so the wait reconnects an explicit TCP link
+        and keeps watching until the Portal answers again: the same boot id
+        means it never restarted. A link that stays quiet for the whole wait, or
+        that leaves no boot id to compare against, still counts as a restart.
+        """
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            portal_answers = False
+            try:
+                state = self.adb_run(["get-state"], timeout=5)
+                portal_answers = (
+                    state.returncode == 0 and state.stdout.strip() == "device"
+                )
+            except ProvisionError:
+                pass
+            if not portal_answers:
+                if (
+                    command_reached_portal
+                    or not before_boot_id
+                    or time.monotonic() >= deadline
+                ):
+                    return True
+                if self._serial_is_explicit_tcp:
+                    try:
+                        self.run(["adb", "connect", self.serial], timeout=5)
+                    except ProvisionError:
+                        pass
+                time.sleep(1)
+                continue
+            observed_boot_id = self.boot_id_or_empty()
+            if (
+                before_boot_id
+                and observed_boot_id
+                and observed_boot_id != before_boot_id
+            ):
+                return True
+            if (
+                not command_reached_portal
+                and observed_boot_id
+                and observed_boot_id == before_boot_id
+            ):
+                return False
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(1)
+
+    def reboot(
+        self,
+        step: str | None = None,
+        reason: str = "",
+        seconds: int = SCREEN_COUNTDOWN_SECONDS,
+    ) -> tuple[str, str]:
         before = self.adb_run(
             ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
             timeout=5,
@@ -870,7 +983,7 @@ class PortalProvisioner:
         ).stdout.strip()
         if step:
             self.screen_step(step, "active")
-        self.reboot_device()
+        self.reboot_device(reason=reason, seconds=seconds)
         after = self.connect_after_reboot(before)
         if step:
             self.screen_step(step, "done")
@@ -954,7 +1067,9 @@ class PortalProvisioner:
             )
         raise ProvisionError(
             f"{self.serial} did not complete a new boot after {before}; "
-            f"last valid boot ID was {last_boot_id!r}{adb_hint}"
+            f"last valid boot ID was {last_boot_id!r}{adb_hint}. If the restart "
+            "command did not reach the Portal, hold the Portal's power button to "
+            "shut it down, then turn it back on, and run this script again."
         )
 
     def verify_target(self, require_supported: bool = True) -> PortalTarget | None:
@@ -5207,7 +5322,10 @@ class PortalProvisioner:
                 # applies the exploit's writes.
                 self.screen_step(SCREEN_STEP_CLEANUP_REBOOT, "active")
                 self.cleanup_reboot_started = True
-            self.reboot_device()
+            if self.screen_steps:
+                self.reboot_device()
+            else:
+                self.reboot_device(reason="Applying the changes", seconds=10)
             process.terminate()
             try:
                 process.wait(timeout=3)
@@ -5725,7 +5843,10 @@ class PortalProvisioner:
             if success:
                 self.screen_step(SCREEN_STEP_CLEANUP_REBOOT, "active")
                 self.cleanup_reboot_started = True
-            self.reboot_device()
+            if self.screen_steps:
+                self.reboot_device()
+            else:
+                self.reboot_device(reason="Applying the changes", seconds=10)
         return success
 
     def verify_watchdog(self, wait_seconds: int = 25) -> str:
@@ -7391,12 +7512,22 @@ class PortalProvisioner:
         # The restarts this call makes are numbered in order, so a call that makes
         # only one (it was handed the attempt's own boot) uses the first step.
         verification_step = SCREEN_STEP_VERIFY_FIRST
+        countdown_reason = "" if self.screen_steps else "Checking the changes stick"
+        countdown_seconds = SCREEN_COUNTDOWN_SECONDS if self.screen_steps else 10
         if first_boot is None:
-            _, first_boot = self.reboot(verification_step)
+            _, first_boot = self.reboot(
+                verification_step,
+                reason=countdown_reason,
+                seconds=countdown_seconds,
+            )
             verification_step = SCREEN_STEP_VERIFY_SECOND
         self.verify_requested_state()
         print("VERIFY_REBOOT starting", flush=True)
-        before, second_boot = self.reboot(verification_step)
+        before, second_boot = self.reboot(
+            verification_step,
+            reason=countdown_reason,
+            seconds=countdown_seconds,
+        )
         if before != first_boot:
             raise ProvisionError(
                 f"unexpected boot changed before verification: {first_boot} -> {before}"
@@ -8209,7 +8340,10 @@ class PortalProvisioner:
                         )
                     else:
                         print(f"INSTALL_ATTEMPT={attempt} preparing clean boot", flush=True)
-                        _, boot_id = self.reboot()
+                        _, boot_id = self.reboot(
+                            reason=self.clean_boot_countdown_reason(),
+                            seconds=10,
+                        )
                 else:
                     boot_id = clean_boot_id
                     clean_boot_id = None
@@ -8265,7 +8399,10 @@ class PortalProvisioner:
                                         "reason=unusable-capture",
                                         flush=True,
                                     )
-                                    _, clean_boot_id = self.reboot()
+                                    _, clean_boot_id = self.reboot(
+                                        reason="Reading the kernel addresses again",
+                                        seconds=10,
+                                    )
                         except ProvisionError as reconnect_error:
                             print(
                                 "ADDRESS_DISCOVERY_RECONNECT_FAILED "

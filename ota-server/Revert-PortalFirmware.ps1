@@ -461,7 +461,9 @@ function Wait-PortalRestart {
     return "gone"
 }
 
-# Restart the Portal and wait for it to come back on a new boot.
+# Restart the Portal and wait for it to come back on a new boot. The only restart this
+# script makes is the checklist's own finish step, which the screen already shows as the
+# step that is running, so the count carries no reason line and keeps its short count.
 function Restart-Portal {
     $bootId = Get-PortalBootId
     if (-not $bootId) {
@@ -1087,6 +1089,7 @@ try {
             Write-Ok "The Portal will finish the job the next time it is restarted."
             Write-Host "To finish: restart the Portal (hold the power button, or unplug it and plug it back in)."
             Write-Host "You do not need to run this script again."
+            Set-SetupScreenStep -Phase 7 -Key "finish" -State "skipped"
             Complete-OtaScreen
         }
     } else {

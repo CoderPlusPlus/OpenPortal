@@ -723,10 +723,11 @@ function Start-SetupScreenPhase {
     if ($steps.Count -gt 0) { $steps[0].State = "active" }
 }
 
-# Marks the end of the phase that is running: every step it owns is done by then.
+# Marks the end of the phase that is running: every step it owns is done by then, except
+# one the run left skipped.
 function Complete-SetupScreenPhase {
     foreach ($step in @($script:SetupScreenSteps | Where-Object { $_.Phase -eq $script:SetupScreenPhase })) {
-        $step.State = "done"
+        if ($step.State -ne "skipped") { $step.State = "done" }
     }
     $script:SetupScreenPhase = 0
 }
@@ -744,13 +745,14 @@ function Set-SetupScreenStep {
     Update-SetupScreen
 }
 
-# Marks every step of a phase done and settles it, for a phase whose steps are all
-# finished before the loop reaches it: the OTA guard is set up ahead of the phases,
-# so the loop must not put its steps back to running.
+# Settles a phase whose steps are all decided before the loop reaches it: the OTA guard
+# is set up ahead of the phases, so the loop must not put its steps back to running. The
+# steps are marked done, or skipped when the run left the phase's work undone.
 function Settle-SetupScreenPhase {
-    param([int]$Number)
+    param([int]$Number, [switch]$Skipped)
+    $state = if ($Skipped) { "skipped" } else { "done" }
     foreach ($step in @($script:SetupScreenSteps | Where-Object { $_.Phase -eq $Number })) {
-        $step.State = "done"
+        $step.State = $state
     }
     $script:SetupScreenSettledPhases[$Number] = $true
     Update-SetupScreen
@@ -767,7 +769,8 @@ function Update-SetupScreen {
     if ($Finished) { $detail = "All done." }
     $items = @()
     foreach ($step in $script:SetupScreenSteps) {
-        $items += '{"text":' + (ConvertTo-ScreenJsonString $step.Text) + ',"state":"' + $step.State + '"}'
+        $items += '{"text":' + (ConvertTo-ScreenJsonString $step.Text) + ',"state":"' + $step.State +
+                  '","detail":' + (ConvertTo-ScreenJsonString $step.Detail) + '}'
     }
     $finishedText = if ($Finished) { "true" } else { "false" }
     $groupJson = '{"title":' + (ConvertTo-ScreenJsonString $script:SetupScreenGroup) +
@@ -794,14 +797,118 @@ function Show-SetupScreen {
 }
 
 # Counts the Portal down to a restart this script is about to make, so the screen
-# says why it is going dark. The countdown is not part of the checklist itself.
+# says why it is going dark. A restart that is one of the checklist's own steps needs
+# no reason: the screen already says what that step does. The countdown is not part of
+# the checklist itself.
 function Show-SetupScreenCountdown {
+    param([string]$Reason = "", [int]$Seconds = 3)
     if (-not $script:SetupScreenLive) { return }
-    for ($n = 3; $n -ge 1; $n--) {
+    for ($n = $Seconds; $n -ge 1; $n--) {
         $text = "Rebooting in $n..."
         Write-Host $text
-        $null = Invoke-AdbQuiet shell "am start -n $($script:SetupScreenPackage)/.SetupActivity --es countdown '$text'"
+        $extras = "--es countdown '$text'"
+        if ($Reason) { $extras = "$extras --es countdownreason '$Reason'" }
+        $null = Invoke-AdbQuiet shell "am start -n $($script:SetupScreenPackage)/.SetupActivity $extras"
         Start-Sleep -Seconds 1
+    }
+}
+
+# True when the Portal has a Wi-Fi address right now. The cached address is cleared first, so
+# the answer is the Portal's state now, which is what a step that needs it on a network asks.
+function Test-PortalWifiAddress {
+    $script:PortalIp = $null
+    return [bool](Get-PortalIp)
+}
+
+# The package of the activity in front on the Portal, or "" when the Portal did not answer.
+# Two reads, because firmware prints the line differently: the activity dump's resumed activity,
+# and the window dump's focused app when that line is not there.
+function Get-PortalForegroundPackage {
+    $r = Invoke-AdbQuiet shell "dumpsys activity activities"
+    if ($r.Code -eq 0 -and $r.Output -match '(?m)^\s*(?:m|top)?ResumedActivity[:=].*?\s([\w.]+)/[\w.$]+') {
+        return $Matches[1]
+    }
+    $r = Invoke-AdbQuiet shell "dumpsys window"
+    if ($r.Code -eq 0 -and $r.Output -match '(?m)^\s*mFocusedApp=.*?\s([\w.]+)/[\w.$]+') {
+        return $Matches[1]
+    }
+    return ""
+}
+
+# True while the Portal's own settings app is the activity in front. The app is the one the
+# question's Open settings button opens, so its package is read from the Portal rather than
+# assumed. A read that fails counts as not in front, which only means the question is put
+# again the way it was before.
+function Test-PortalSettingsInFront {
+    $resolved = (Invoke-AdbQuiet shell "cmd package resolve-activity --brief -a android.settings.WIFI_SETTINGS").Output
+    $settings = if ($resolved -match '([\w.]+)/[\w.$]+') { $Matches[1] } else { "com.android.settings" }
+    return ((Get-PortalForegroundPackage) -eq $settings)
+}
+
+# Asks the user to put the Portal on a Wi-Fi network, on the Portal's own screen, and waits for
+# the app's answer: Open settings opens the Portal's Wi-Fi settings and the wait goes on until the
+# Portal has a Wi-Fi address, and Cancel stops the run. The box's own wording is the internet one;
+# the wait here is for the address, because that is what a step that asks for it needs. A box whose
+# wait runs out is put again with a fresh token, so the user decides when to give up, but never
+# while the Portal's settings app is in front: that box would pull the user off the network screen
+# they are typing on, so the wait goes on and the box comes back when they return. Returns $true
+# when the Portal has a Wi-Fi address, and $false when the run should stop instead: the user
+# canceled, or the Portal's screen is not up. A question that cannot be asked or answered -- it
+# cannot be put on the screen, the Portal stops answering ADB, or no answer comes -- stops the run
+# with its own message, so the user is never told to join a network when that is not what is wrong.
+function Show-PortalNeedsWifi {
+    param([int]$TimeoutSeconds = 60, [int]$AnswerTimeoutSeconds = 120)
+    if (-not $script:SetupScreenLive) {
+        Write-Notice "The Portal's screen is not showing the checklist, so the question was not put on it."
+        return $false
+    }
+    $activity = "am start -n $($script:SetupScreenPackage)/.SetupActivity"
+    while ($true) {
+        $token = [guid]::NewGuid().ToString("N")
+        $r = Invoke-AdbQuiet shell "$activity --es dialog needs_internet --es dialogtoken '$token'"
+        if ($r.Code -ne 0) {
+            throw ("The question asking the Portal to join a Wi-Fi network could not be put on its screen: " +
+                   "$($r.Output)`nMake sure the Portal is switched on and showing its screen, then run the script again.")
+        }
+        Write-Notice "The Portal has no Wi-Fi address. On the Portal's screen, tap Open settings and join a Wi-Fi network."
+        $answer = ""
+        $answerDeadline = (Get-Date).AddSeconds($AnswerTimeoutSeconds)
+        while (-not $answer) {
+            Start-Sleep -Seconds 2
+            if ((Invoke-AdbQuiet get-state).Output -ne "device") {
+                throw ("The Portal stopped answering ADB while the question was on its screen, so the answer was never " +
+                       "read. Check the USB cable and that the Portal is switched on, then run the script again.")
+            }
+            $log = (Invoke-AdbQuiet shell "logcat -d -s PortalSetupScreen:I").Output
+            if ($log -match "DIALOG_RESULT token=$token action=(settings|cancel)") {
+                $answer = $Matches[1]
+            } elseif ((Get-Date) -ge $answerDeadline) {
+                $null = Invoke-AdbQuiet shell "$activity --es dialog none"
+                throw ("The Portal did not answer the question on its screen within $AnswerTimeoutSeconds seconds, so the run " +
+                       "was stopped. The question may have closed without an answer; run the script again and answer it on " +
+                       "the Portal's screen.")
+            }
+        }
+        if ($answer -eq "cancel") {
+            $null = Invoke-AdbQuiet shell "$activity --es dialog none"
+            return $false
+        }
+        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        $wentToSettings = $false
+        while ($true) {
+            if (Test-PortalWifiAddress) {
+                $null = Invoke-AdbQuiet shell "$activity --es dialog none"
+                Show-SetupScreen
+                return $true
+            }
+            if (Test-PortalSettingsInFront) {
+                $wentToSettings = $true
+            } elseif ($wentToSettings -or (Get-Date) -ge $deadline) {
+                break
+            }
+            Start-Sleep -Seconds 3
+        }
+        Write-Notice "The Portal still has no Wi-Fi address."
     }
 }
 
@@ -845,15 +952,20 @@ function Start-SetupScreen {
     }
 }
 
-# The Portal's checklist when a run fails: the step that was running is marked
-# failed, and the reason goes on the screen. The app stays installed, so the
-# reason is still there until a run that works takes the screen away.
+# The Portal's checklist when a run fails: the reason goes on the screen, and the app
+# marks the step it was showing as the one that failed. The state carries no item list, so
+# the app keeps the ticks it already has. The app stays installed, so the reason is still
+# there until a run that works takes the screen away.
 function Show-SetupScreenFailure {
     param([string]$ErrorText)
-    foreach ($step in $script:SetupScreenSteps) {
-        if ($step.State -eq "active") { $step.State = "failed" }
+    if (-not $script:SetupScreenLive) { return }
+    $json = '{"title":' + (ConvertTo-ScreenJsonString $script:SetupScreenTitle) +
+            ',"error":' + (ConvertTo-ScreenJsonString $ErrorText) + '}'
+    $payload = "'" + $json.Replace('"', '\"') + "'"
+    $r = Invoke-AdbQuiet shell "am start -n $($script:SetupScreenPackage)/.SetupActivity --es state $payload"
+    if ($r.Code -ne 0) {
+        Write-Notice "Could not update the Portal's setup screen: $($r.Output)"
     }
-    Update-SetupScreen -ErrorText $ErrorText
 }
 
 # Shows the finished checklist for a moment, then removes the app so the Portal

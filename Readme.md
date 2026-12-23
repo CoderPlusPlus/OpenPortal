@@ -110,9 +110,13 @@ itself, so the rewrites are only needed for that first setup.
    That's expected behavior and is nothing to worry about.  It may reboot many times. Just watch 
    the script output for errors.
    While it works, the Portal's own screen shows a live checklist of the steps, so you can see
-   where it is even while it restarts.  When the setup finishes, the Portal goes back to its
-   normal screen; if a step fails, or you stop the run early, the Portal's screen shows what
-   happened until a later successful run cleans it up.
+   where it is even while it restarts.  A step you choose to skip is shown crossed out instead
+   of ticked.  If the Portal's screen says a step needs an internet connection, join a Wi-Fi
+   network on the Portal: the script waits for you, and stops if you cancel.  If the screen says
+   a restart is taking longer than expected, hold the power button to shut the Portal down and
+   turn it back on; the message clears as soon as the script reports the next step.  When the
+   setup finishes, the Portal goes back to its normal screen; if a step fails, or you stop the
+   run early, the Portal's screen shows what happened until a later successful run cleans it up.
 6. When you see the box that says **"Done!  Your Portal has been opened!"**, the script is finished
    and Play Store is installed and ready to use!
    
