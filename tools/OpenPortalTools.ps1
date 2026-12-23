@@ -636,14 +636,13 @@ function Tap-VpnConsentDialog {
 # shell can break the value.
 
 # The checklist app the scripts put on the Portal's screen while they work. The
-# title and the group label are the screen's two headings; a run that sets neither
-# gets the launcher's wording.
+# title is the screen's heading; a run that does not set one gets the launcher's
+# wording.
 $script:SetupScreenPackage = "dev.portal.setupscreen"
 $script:SetupScreenApk = Join-Path $ToolRoot "setup-screen\build\portal-setup-screen.apk"
 $script:SetupScreenLive = $false
 $script:SetupScreenSteps = @()
 $script:SetupScreenTitle = "Setting up your Portal"
-$script:SetupScreenGroup = "Setup steps"
 
 # The phase the run is on now, so a phase that owns several steps (the root work)
 # can be finished in one go.
@@ -667,67 +666,99 @@ function ConvertTo-ScreenJsonString {
     return $sb.ToString()
 }
 
-# The four steps the root work shows on the Portal's checklist. The texts are the
-# names the provisioner ticks by, so they have to match its own list exactly.
+# The five steps the root work shows on the Portal's checklist, under the phase's own
+# item. The texts are the names the provisioner ticks by, so they have to match its
+# own list exactly. The full run restarts the Portal twice more after the clean boot,
+# and -CleanBootOnly drops that promise for a run that makes the clean boot only.
 function New-ExploitChecklistSteps {
+    param([switch]$CleanBootOnly)
+    $cleanBootDetail = "The Portal restarts so the exploit begins fresh."
+    if (-not $CleanBootOnly) { $cleanBootDetail = "$cleanBootDetail Two more restarts follow." }
     return @(
-        [pscustomobject]@{ Text = "Gain root";            Detail = "Running the exploit on the Portal." }
-        [pscustomobject]@{ Text = "Cleanup reboot";       Detail = "Restarting the Portal to finish the root work." }
-        [pscustomobject]@{ Text = "Verification boot #1"; Detail = "Restarting to check the changes stick." }
-        [pscustomobject]@{ Text = "Verification boot #2"; Detail = "One more restart to confirm everything stuck." }
+        [pscustomobject]@{ Key = "clean-boot"; Text = "Starting from a clean boot";               Detail = $cleanBootDetail }
+        [pscustomobject]@{ Key = "wireless";   Text = "Setting up the wireless recovery channel"; Detail = "The Portal stays reachable over Wi-Fi after a restart." }
+        [pscustomobject]@{ Key = "adb";        Text = "Keeping ADB alive across restarts";        Detail = "ADB stays switched on through future restarts." }
+        [pscustomobject]@{ Key = "apply";      Text = "Restarting to apply the changes";          Detail = "The changes take effect on this restart." }
+        [pscustomobject]@{ Key = "verify";     Text = "Restarting to check the changes stick";    Detail = "One last restart proves everything survived." }
     )
 }
 
-# The steps the Portal's screen shows: one per chosen phase, in catalogue order,
-# unless the phase names its own steps. A named step carries a key, which is how the
-# phase that owns it ticks it without naming the wording twice.
+# The checklist the Portal's screen shows: one group per chosen phase, in catalogue
+# order. A phase shows a single item of its own, or a parent item named by the table
+# with its steps as children; a named step carries a key, which is how the phase that
+# owns it ticks it without naming the wording twice.
 function New-SetupScreenSteps {
     param($Catalogue, $Wanted, $ScreenText)
-    $steps = @()
+    $phases = @()
     foreach ($ph in $Catalogue) {
         if (-not $Wanted.ContainsKey($ph.n)) { continue }
         $entry = if ($ScreenText.ContainsKey($ph.n)) { $ScreenText[$ph.n] } else { $null }
+        # The app drops an item with no text, so the phase's own item text is never left empty.
+        $fallbackText = $ph.label -replace '^Phase \d+ - ', ''
+        if (-not $fallbackText) { $fallbackText = "Phase $($ph.n)" }
+        $itemText = if ($entry -and $entry.Text) { $entry.Text } else { $fallbackText }
+        $itemDetail = if ($entry) { $entry.Detail } else { "" }
+        # A phase's catalogue entry can name the group's heading; without one, a label that
+        # opens with the phase number is headed with the number alone, and any other label is
+        # used whole.
+        $heading = $ph.label
+        if ($ph.ContainsKey("heading")) { $heading = $ph.heading }
+        elseif ($ph.label -match '^(Phase \d+) - ') { $heading = $Matches[1] }
+        $phase = [pscustomobject]@{
+            Phase   = $ph.n
+            Heading = $heading
+            Key     = ""
+            Text    = $itemText
+            Detail  = $itemDetail
+            State   = "pending"
+            Items   = @()
+        }
         if ($entry -and $entry.Steps) {
-            foreach ($sub in $entry.Steps) {
-                $steps += [pscustomobject]@{
-                    Phase  = $ph.n
-                    Key    = $sub.Key
-                    Text   = $sub.Text
-                    Detail = $sub.Detail
-                    State  = "pending"
+            if ($entry.Steps.Count -eq 1) {
+                # A phase with one step shows that step as its own item.
+                $phase.Key = $entry.Steps[0].Key
+                if ($entry.Steps[0].Text) { $phase.Text = $entry.Steps[0].Text }
+                $phase.Detail = $entry.Steps[0].Detail
+            } else {
+                if ($entry["Item"]) { $phase.Text = $entry["Item"] }
+                $phase.Detail = ""
+                foreach ($sub in $entry.Steps) {
+                    $phase.Items += [pscustomobject]@{
+                        Key    = $sub.Key
+                        Text   = $sub.Text
+                        Detail = $sub.Detail
+                        State  = "pending"
+                    }
                 }
             }
-            continue
         }
-        $stepText = if ($entry) { $entry.Text } else { $ph.label -replace '^Phase \d+ - ', '' }
-        $stepDetail = if ($entry) { $entry.Detail } else { "" }
-        $steps += [pscustomobject]@{
-            Phase  = $ph.n
-            Key    = ""
-            Text   = "$($ph.n). $stepText"
-            Detail = $stepDetail
-            State  = "pending"
-        }
+        $phases += $phase
     }
-    return ,$steps
+    return ,$phases
 }
 
-# Marks the start of a phase: its first step is the one running now. A phase that
+# Marks the start of a phase: its first item is the one running now. A phase that
 # owns several steps ticks its own as the work reaches them, and a phase whose steps
 # were already finished before the loop (the OTA guard) is left alone.
 function Start-SetupScreenPhase {
     param([int]$Number)
     if ($script:SetupScreenSettledPhases.ContainsKey($Number)) { return }
     $script:SetupScreenPhase = $Number
-    $steps = @($script:SetupScreenSteps | Where-Object { $_.Phase -eq $Number })
-    if ($steps.Count -gt 0) { $steps[0].State = "active" }
+    $phase = @($script:SetupScreenSteps | Where-Object { $_.Phase -eq $Number })[0]
+    if (-not $phase) { return }
+    $item = if ($phase.Items.Count -gt 0) { $phase.Items[0] } else { $phase }
+    $item.State = "active"
 }
 
 # Marks the end of the phase that is running: every step it owns is done by then, except
 # one the run left skipped.
 function Complete-SetupScreenPhase {
-    foreach ($step in @($script:SetupScreenSteps | Where-Object { $_.Phase -eq $script:SetupScreenPhase })) {
-        if ($step.State -ne "skipped") { $step.State = "done" }
+    $phase = @($script:SetupScreenSteps | Where-Object { $_.Phase -eq $script:SetupScreenPhase })[0]
+    if ($phase) {
+        $items = if ($phase.Items.Count -gt 0) { $phase.Items } else { @($phase) }
+        foreach ($step in $items) {
+            if ($step.State -ne "skipped") { $step.State = "done" }
+        }
     }
     $script:SetupScreenPhase = 0
 }
@@ -736,7 +767,15 @@ function Complete-SetupScreenPhase {
 # reported: it means the step table and the phase have drifted apart.
 function Set-SetupScreenStep {
     param([int]$Phase, [string]$Key, [string]$State)
-    $step = @($script:SetupScreenSteps | Where-Object { $_.Phase -eq $Phase -and $_.Key -eq $Key })[0]
+    $phaseItem = @($script:SetupScreenSteps | Where-Object { $_.Phase -eq $Phase })[0]
+    $step = $null
+    if ($phaseItem) {
+        if ($phaseItem.Items.Count -gt 0) {
+            $step = @($phaseItem.Items | Where-Object { $_.Key -eq $Key })[0]
+        } elseif ($phaseItem.Key -eq $Key) {
+            $step = $phaseItem
+        }
+    }
     if (-not $step) {
         Write-Bad "The checklist has no step '$Key' in phase $Phase."
         return
@@ -751,11 +790,24 @@ function Set-SetupScreenStep {
 function Settle-SetupScreenPhase {
     param([int]$Number, [switch]$Skipped)
     $state = if ($Skipped) { "skipped" } else { "done" }
-    foreach ($step in @($script:SetupScreenSteps | Where-Object { $_.Phase -eq $Number })) {
-        $step.State = $state
+    $phase = @($script:SetupScreenSteps | Where-Object { $_.Phase -eq $Number })[0]
+    if ($phase) {
+        $items = if ($phase.Items.Count -gt 0) { $phase.Items } else { @($phase) }
+        foreach ($step in $items) { $step.State = $state }
     }
     $script:SetupScreenSettledPhases[$Number] = $true
     Update-SetupScreen
+}
+
+# The item that is running now: each phase's own steps when it has any, otherwise the phase
+# itself. $null when nothing is running.
+function Get-SetupScreenActiveStep {
+    foreach ($phase in $script:SetupScreenSteps) {
+        $items = if ($phase.Items.Count -gt 0) { $phase.Items } else { @($phase) }
+        $active = @($items | Where-Object { $_.State -eq "active" })
+        if ($active.Count -gt 0) { return $active[0] }
+    }
+    return $null
 }
 
 # Sends the checklist's current state to the Portal. A failure is reported but
@@ -764,18 +816,27 @@ function Update-SetupScreen {
     param([string]$ErrorText = "", [switch]$Finished)
     if (-not $script:SetupScreenLive) { return }
     $detail = ""
-    $active = @($script:SetupScreenSteps | Where-Object { $_.State -eq "active" })
-    if ($active.Count -gt 0) { $detail = $active[0].Detail }
+    $active = Get-SetupScreenActiveStep
+    if ($active) { $detail = $active.Detail }
     if ($Finished) { $detail = "All done." }
-    $items = @()
-    foreach ($step in $script:SetupScreenSteps) {
-        $items += '{"text":' + (ConvertTo-ScreenJsonString $step.Text) + ',"state":"' + $step.State +
-                  '","detail":' + (ConvertTo-ScreenJsonString $step.Detail) + '}'
+    $groups = @()
+    foreach ($phase in $script:SetupScreenSteps) {
+        $items = @()
+        foreach ($step in $phase.Items) {
+            $items += '{"text":' + (ConvertTo-ScreenJsonString $step.Text) + ',"state":"' + $step.State +
+                      '","detail":' + (ConvertTo-ScreenJsonString $step.Detail) + '}'
+        }
+        $item = '{"text":' + (ConvertTo-ScreenJsonString $phase.Text) + ',"state":"' + $phase.State +
+                '","detail":' + (ConvertTo-ScreenJsonString $phase.Detail)
+        if ($items.Count -gt 0) { $item = $item + ',"items":[' + ($items -join ',') + ']' }
+        $item = $item + '}'
+        $heading = "Phase $($phase.Phase)"
+        if ($phase.PSObject.Properties["Heading"] -and $phase.Heading) { $heading = $phase.Heading }
+        $groups += '{"title":' + (ConvertTo-ScreenJsonString $heading) +
+                   ',"items":[' + $item + ']}'
     }
     $finishedText = if ($Finished) { "true" } else { "false" }
-    $groupJson = '{"title":' + (ConvertTo-ScreenJsonString $script:SetupScreenGroup) +
-                 ',"items":[' + ($items -join ',') + ']}'
-    $json = '{"title":' + (ConvertTo-ScreenJsonString $script:SetupScreenTitle) + ',"groups":[' + $groupJson + '],' +
+    $json = '{"title":' + (ConvertTo-ScreenJsonString $script:SetupScreenTitle) + ',"groups":[' + ($groups -join ',') + '],' +
             '"detail":' + (ConvertTo-ScreenJsonString $detail) +
             ',"error":' + (ConvertTo-ScreenJsonString $ErrorText) +
             ',"finished":' + $finishedText + '}'

@@ -297,15 +297,17 @@ UID1000_RUNTIME_APK_LOCAL = (
 # The Portal's checklist app (the OpenPortal setup screen). --screen-package names
 # the app to drive, and the app matches these step texts exactly.
 SCREEN_ACTIVITY = ".SetupActivity"
-SCREEN_STEP_GAIN_ROOT = "Gain root"
-SCREEN_STEP_CLEANUP_REBOOT = "Cleanup reboot"
-SCREEN_STEP_VERIFY_FIRST = "Verification boot #1"
-SCREEN_STEP_VERIFY_SECOND = "Verification boot #2"
+SCREEN_STEP_CLEAN_BOOT = "Starting from a clean boot"
+SCREEN_STEP_WIRELESS_ADB = "Setting up the wireless recovery channel"
+SCREEN_STEP_ADB_FRAMEWORK = "Keeping ADB alive across restarts"
+SCREEN_STEP_APPLY_RESTART = "Restarting to apply the changes"
+SCREEN_STEP_VERIFY_RESTART = "Restarting to check the changes stick"
 SCREEN_STEPS = (
-    SCREEN_STEP_GAIN_ROOT,
-    SCREEN_STEP_CLEANUP_REBOOT,
-    SCREEN_STEP_VERIFY_FIRST,
-    SCREEN_STEP_VERIFY_SECOND,
+    SCREEN_STEP_CLEAN_BOOT,
+    SCREEN_STEP_WIRELESS_ADB,
+    SCREEN_STEP_ADB_FRAMEWORK,
+    SCREEN_STEP_APPLY_RESTART,
+    SCREEN_STEP_VERIFY_RESTART,
 )
 SCREEN_COUNTDOWN_SECONDS = 3
 
@@ -666,6 +668,23 @@ class PortalProvisioner:
             and not self.adb_framework_boot_configured
         )
 
+    # Runs that keep the wireless and framework bootstraps in their own phases
+    # instead of one pass: a later action, or the wireless-only first half.
+    def later_bootstrap_action_requested(self) -> bool:
+        return bool(
+            self.wireless_adb_only
+            or self.ota_prep
+            or self.audio
+            or self.device_owner
+            or self.disable_updates
+            or self.remove_meta_accounts
+            or self.debloat
+            or self.block_remote_wipe
+            or self.optimize_presence
+            or self.presence_fps_cap is not None
+            or self.permission_grants
+        )
+
     def adb_framework_boot_preflight(self) -> bool:
         configured = self.adb_run(
             ["shell", "test", "-f", ADB_FRAMEWORK_BOOT_INSTALLED_REMOTE],
@@ -818,7 +837,7 @@ class PortalProvisioner:
             )
 
     def screen_step(self, name: str, state: str) -> None:
-        """Set one of the root work's four checklist steps; only the run that owns them ticks."""
+        """Set one of the root work's five checklist steps; only the run that owns them ticks."""
         if not self.screen_steps:
             return
         if state == "done":
@@ -860,11 +879,21 @@ class PortalProvisioner:
 
     def clean_boot_countdown_reason(self) -> str:
         """Say why the run makes the clean boot, and how many restarts the run makes."""
-        if self.screen_steps or self.ota_prep:
+        if self.ota_prep:
             return "Loading the exploit"
         if self.permission_grants:
             return "Loading the exploit. The Portal will restart twice."
         return "Loading the exploit. The Portal will restart three times."
+
+    def clean_boot_countdown(self) -> tuple[str, int]:
+        """The reason and seconds the attempt's clean boot counts down with.
+
+        A run that owns the checklist names the clean boot as one of its own
+        steps, so it carries no reason line and uses the short count.
+        """
+        reason = "" if self.screen_steps else self.clean_boot_countdown_reason()
+        seconds = SCREEN_COUNTDOWN_SECONDS if self.screen_steps else 10
+        return reason, seconds
 
     def reboot_device(
         self,
@@ -5317,10 +5346,11 @@ class PortalProvisioner:
                 f"success={int(success)} early_failure={int(failed)}"
             )
             if success:
-                self.screen_step(SCREEN_STEP_GAIN_ROOT, "done")
+                self.screen_step(SCREEN_STEP_WIRELESS_ADB, "done")
+                self.screen_step(SCREEN_STEP_ADB_FRAMEWORK, "done")
                 # The reboot that ends a successful attempt is the one that
                 # applies the exploit's writes.
-                self.screen_step(SCREEN_STEP_CLEANUP_REBOOT, "active")
+                self.screen_step(SCREEN_STEP_APPLY_RESTART, "active")
                 self.cleanup_reboot_started = True
             if self.screen_steps:
                 self.reboot_device()
@@ -5829,7 +5859,8 @@ class PortalProvisioner:
             flush=True,
         )
         if success:
-            self.screen_step(SCREEN_STEP_GAIN_ROOT, "done")
+            self.screen_step(SCREEN_STEP_WIRELESS_ADB, "done")
+            self.screen_step(SCREEN_STEP_ADB_FRAMEWORK, "done")
         if success and self.ota_prep:
             print(
                 "COREPATTERN_OTA_PREP_KEEP_ARMED note=the armed exploit must "
@@ -5841,7 +5872,7 @@ class PortalProvisioner:
             # An armed exploit holds the corrupted heap open, so only a reboot
             # may stop it; its exit would panic the device.
             if success:
-                self.screen_step(SCREEN_STEP_CLEANUP_REBOOT, "active")
+                self.screen_step(SCREEN_STEP_APPLY_RESTART, "active")
                 self.cleanup_reboot_started = True
             if self.screen_steps:
                 self.reboot_device()
@@ -7509,22 +7540,20 @@ class PortalProvisioner:
         )
 
     def verify_across_two_reboots(self, first_boot: str | None = None) -> None:
-        # The restarts this call makes are numbered in order, so a call that makes
-        # only one (it was handed the attempt's own boot) uses the first step.
-        verification_step = SCREEN_STEP_VERIFY_FIRST
+        # The checklist names one verification restart, so both reboots this call
+        # can make are that one check.
         countdown_reason = "" if self.screen_steps else "Checking the changes stick"
         countdown_seconds = SCREEN_COUNTDOWN_SECONDS if self.screen_steps else 10
         if first_boot is None:
             _, first_boot = self.reboot(
-                verification_step,
+                SCREEN_STEP_VERIFY_RESTART,
                 reason=countdown_reason,
                 seconds=countdown_seconds,
             )
-            verification_step = SCREEN_STEP_VERIFY_SECOND
         self.verify_requested_state()
         print("VERIFY_REBOOT starting", flush=True)
         before, second_boot = self.reboot(
-            verification_step,
+            SCREEN_STEP_VERIFY_RESTART,
             reason=countdown_reason,
             seconds=countdown_seconds,
         )
@@ -7701,6 +7730,7 @@ class PortalProvisioner:
             and self.target.audio_installer_credentials
             and not self.wireless_adb_only
             and not self.adb_framework_only
+            and self.later_bootstrap_action_requested()
         ):
             phase_logs = self.log_dir / "wireless-adb-bootstrap"
             phase_logs.mkdir(parents=True, exist_ok=True)
@@ -7740,6 +7770,7 @@ class PortalProvisioner:
             and self.target
             and self.target.uid1000_installer_credentials
             and not self.adb_framework_only
+            and self.later_bootstrap_action_requested()
         ):
             phase_logs = self.log_dir / "adb-framework-bootstrap"
             phase_logs.mkdir(parents=True, exist_ok=True)
@@ -8320,7 +8351,6 @@ class PortalProvisioner:
             clean_boot_id: str | None = None
             skip_clean_boot = bool(os.environ.get("PORTAL_SKIP_CLEAN_BOOT"))
             for attempt in range(1, self.attempts + 1):
-                self.screen_step(SCREEN_STEP_GAIN_ROOT, "active")
                 if clean_boot_id is None:
                     if skip_clean_boot:
                         skip_clean_boot = False
@@ -8340,10 +8370,12 @@ class PortalProvisioner:
                         )
                     else:
                         print(f"INSTALL_ATTEMPT={attempt} preparing clean boot", flush=True)
+                        clean_reason, clean_seconds = self.clean_boot_countdown()
+                        self.screen_step(SCREEN_STEP_CLEAN_BOOT, "active")
                         _, boot_id = self.reboot(
-                            reason=self.clean_boot_countdown_reason(),
-                            seconds=10,
+                            reason=clean_reason, seconds=clean_seconds
                         )
+                        self.screen_step(SCREEN_STEP_CLEAN_BOOT, "done")
                 else:
                     boot_id = clean_boot_id
                     clean_boot_id = None
@@ -8352,6 +8384,10 @@ class PortalProvisioner:
                         f"boot_id={boot_id}",
                         flush=True,
                     )
+                # The exploit sets the wireless recovery channel up, so that step is
+                # the one the screen shows as running while the helper works; a
+                # failed attempt leaves it running into the next attempt.
+                self.screen_step(SCREEN_STEP_WIRELESS_ADB, "active")
                 if self.target.address_discovery_settle_seconds:
                     print(
                         "ADDRESS_DISCOVERY_SETTLE "
@@ -8427,7 +8463,7 @@ class PortalProvisioner:
                     continue
                 if self.cleanup_reboot_started:
                     self.cleanup_reboot_started = False
-                    self.screen_step(SCREEN_STEP_CLEANUP_REBOOT, "done")
+                    self.screen_step(SCREEN_STEP_APPLY_RESTART, "done")
                 if use_exploit_sentinel:
                     self.uninstall_exploit_sentinel()
                     sentinel_removed = True
@@ -9187,7 +9223,7 @@ def parse_args() -> argparse.Namespace:
         "--screen-steps",
         action="store_true",
         help=(
-            "with --screen-package, also tick the root work's four steps by "
+            "with --screen-package, also tick the root work's five steps by "
             "name; pass this for the run that does that work, and not for a "
             "run nested inside it"
         ),

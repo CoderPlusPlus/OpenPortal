@@ -87,11 +87,13 @@ public final class SetupActivity extends Activity {
         final String text;
         final String detail;
         final int state;
+        final List<Item> children;
 
-        Item(String text, String detail, int state) {
+        Item(String text, String detail, int state, List<Item> children) {
             this.text = text;
             this.detail = detail;
             this.state = state;
+            this.children = children;
         }
     }
 
@@ -130,6 +132,7 @@ public final class SetupActivity extends Activity {
     private LinearLayout groupList;
     private View activeRow;
     private View failedRow;
+    private int failedDepth = -1;
     private TextView detailView;
     private LinearLayout errorBanner;
     private TextView errorMessage;
@@ -290,15 +293,28 @@ public final class SetupActivity extends Activity {
             if (groupObject == null) {
                 continue;
             }
-            JSONArray itemArray = groupObject.optJSONArray("items");
-            if (itemArray == null) {
+            if (failActiveIn(groupObject.optJSONArray("items"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Fails the deepest running item of this list, a child when a child is the one running, and
+    // returns whether one was found.
+    private static boolean failActiveIn(JSONArray itemArray) throws JSONException {
+        if (itemArray == null) {
+            return false;
+        }
+        for (int itemIndex = 0; itemIndex < itemArray.length(); itemIndex++) {
+            JSONObject itemObject = itemArray.optJSONObject(itemIndex);
+            if (itemObject == null) {
                 continue;
             }
-            for (int itemIndex = 0; itemIndex < itemArray.length(); itemIndex++) {
-                JSONObject itemObject = itemArray.optJSONObject(itemIndex);
-                if (itemObject == null || !"active".equals(stringValue(itemObject, "state"))) {
-                    continue;
-                }
+            if (failActiveIn(itemObject.optJSONArray("items"))) {
+                return true;
+            }
+            if ("active".equals(stringValue(itemObject, "state"))) {
                 itemObject.put("state", "failed");
                 return true;
             }
@@ -352,7 +368,8 @@ public final class SetupActivity extends Activity {
         }
     }
 
-    // Changes the state of every item with this exact text, returning whether any matched.
+    // Changes the state of every item with this exact text, at any depth, returning whether any
+    // matched.
     private static boolean setItemState(JSONObject root, String text, String substate)
             throws JSONException {
         JSONArray groupArray = root.optJSONArray("groups");
@@ -365,16 +382,29 @@ public final class SetupActivity extends Activity {
             if (groupObject == null) {
                 continue;
             }
-            JSONArray itemArray = groupObject.optJSONArray("items");
-            if (itemArray == null) {
+            if (setItemStateIn(groupObject.optJSONArray("items"), text, substate)) {
+                matched = true;
+            }
+        }
+        return matched;
+    }
+
+    private static boolean setItemStateIn(JSONArray itemArray, String text, String substate)
+            throws JSONException {
+        if (itemArray == null) {
+            return false;
+        }
+        boolean matched = false;
+        for (int itemIndex = 0; itemIndex < itemArray.length(); itemIndex++) {
+            JSONObject itemObject = itemArray.optJSONObject(itemIndex);
+            if (itemObject == null) {
                 continue;
             }
-            for (int itemIndex = 0; itemIndex < itemArray.length(); itemIndex++) {
-                JSONObject itemObject = itemArray.optJSONObject(itemIndex);
-                if (itemObject == null || !text.equals(stringValue(itemObject, "text"))) {
-                    continue;
-                }
+            if (text.equals(stringValue(itemObject, "text"))) {
                 itemObject.put("state", substate);
+                matched = true;
+            }
+            if (setItemStateIn(itemObject.optJSONArray("items"), text, substate)) {
                 matched = true;
             }
         }
@@ -418,14 +448,13 @@ public final class SetupActivity extends Activity {
             }
             groups.add(new Group(
                     stringValue(groupObject, "title"),
-                    parseItems(groupObject)));
+                    parseItems(groupObject.optJSONArray("items"))));
         }
         return groups;
     }
 
-    private static List<Item> parseItems(JSONObject groupObject) {
+    private static List<Item> parseItems(JSONArray itemArray) {
         List<Item> items = new ArrayList<>();
-        JSONArray itemArray = groupObject.optJSONArray("items");
         if (itemArray == null) {
             return items;
         }
@@ -435,12 +464,16 @@ public final class SetupActivity extends Activity {
                 continue;
             }
             String text = stringValue(itemObject, "text");
-            if (!text.isEmpty()) {
-                items.add(new Item(
-                        text,
-                        stringValue(itemObject, "detail"),
-                        itemState(stringValue(itemObject, "state"))));
+            if (text.isEmpty()) {
+                continue;
             }
+            List<Item> children = parseItems(itemObject.optJSONArray("items"));
+            int ownState = itemState(stringValue(itemObject, "state"));
+            int state = children.isEmpty() ? ownState : groupState(children);
+            if (ownState == STATE_FAILED) {
+                state = STATE_FAILED;
+            }
+            items.add(new Item(text, stringValue(itemObject, "detail"), state, children));
         }
         return items;
     }
@@ -504,17 +537,32 @@ public final class SetupActivity extends Activity {
     // The detail of the item the run is on, which the screen shows in place of the state's own.
     private String activeItemDetail() {
         for (Group group : groups) {
-            for (Item item : group.items) {
-                if (item.state == STATE_ACTIVE) {
-                    return item.detail;
-                }
+            String shown = runningDetail(group.items);
+            if (shown != null) {
+                return shown;
             }
         }
         return "";
     }
 
-    // Scrolls the checklist until the running step, or the failed one when none is running, is in
-    // view, which needs a laid-out row, so the scroll waits for the draw that follows the layout.
+    // The detail line for a list of items: the deepest running one's own, or the nearest item
+    // above it when that one has none; null when nothing in the list is running.
+    private static String runningDetail(List<Item> items) {
+        for (Item item : items) {
+            String nested = runningDetail(item.children);
+            if (nested != null) {
+                return nested.isEmpty() ? item.detail : nested;
+            }
+            if (item.state == STATE_ACTIVE) {
+                return item.detail;
+            }
+        }
+        return null;
+    }
+
+    // Scrolls the checklist until the running step, or the deepest failed one when none is
+    // running, is in view, which needs a laid-out row, so the scroll waits for the draw that
+    // follows the layout.
     private void keepCurrentStepInView() {
         final View row = activeRow != null ? activeRow : failedRow;
         if (row == null) {
@@ -706,7 +754,7 @@ public final class SetupActivity extends Activity {
     }
 
     private View createGroupView(Group group) {
-        int state = groupState(group);
+        int state = groupState(group.items);
 
         LinearLayout container = new LinearLayout(this);
         container.setOrientation(LinearLayout.VERTICAL);
@@ -731,16 +779,23 @@ public final class SetupActivity extends Activity {
         container.addView(header);
 
         for (Item item : group.items) {
-            container.addView(createItemView(item));
+            addItemViews(container, item, 0);
         }
         return container;
     }
 
-    private View createItemView(Item item) {
+    private void addItemViews(LinearLayout container, Item item, int depth) {
+        container.addView(createItemView(item, depth));
+        for (Item child : item.children) {
+            addItemViews(container, child, depth + 1);
+        }
+    }
+
+    private View createItemView(Item item, int depth) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(40), dp(8), 0, dp(8));
+        row.setPadding(dp(40 + 24 * depth), dp(8), 0, dp(8));
 
         LinearLayout.LayoutParams markParams = new LinearLayout.LayoutParams(
                 dp(24), dp(24));
@@ -761,8 +816,9 @@ public final class SetupActivity extends Activity {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         if (item.state == STATE_ACTIVE) {
             activeRow = row;
-        } else if (item.state == STATE_FAILED && failedRow == null) {
+        } else if (item.state == STATE_FAILED && (failedRow == null || depth > failedDepth)) {
             failedRow = row;
+            failedDepth = depth;
         }
         return row;
     }
@@ -807,18 +863,24 @@ public final class SetupActivity extends Activity {
         return COLOR_MARK_PENDING;
     }
 
-    private static int groupState(Group group) {
-        boolean allDone = !group.items.isEmpty();
+    // The state a list adds up to: failed when any failed, done when all are done, active while
+    // any runs, skipped when one was declined, and pending otherwise.
+    private static int groupState(List<Item> items) {
+        boolean allDone = !items.isEmpty();
         boolean anyActive = false;
         boolean anyFailed = false;
-        for (Item item : group.items) {
+        boolean anySkipped = false;
+        for (Item item : items) {
             if (item.state == STATE_ACTIVE) {
                 anyActive = true;
             }
             if (item.state == STATE_FAILED) {
                 anyFailed = true;
             }
-            if (item.state != STATE_DONE && item.state != STATE_SKIPPED) {
+            if (item.state == STATE_SKIPPED) {
+                anySkipped = true;
+            }
+            if (item.state != STATE_DONE) {
                 allDone = false;
             }
         }
@@ -828,7 +890,10 @@ public final class SetupActivity extends Activity {
         if (anyFailed) {
             return STATE_FAILED;
         }
-        return anyActive ? STATE_ACTIVE : STATE_PENDING;
+        if (anyActive) {
+            return STATE_ACTIVE;
+        }
+        return anySkipped ? STATE_SKIPPED : STATE_PENDING;
     }
 
     private static int groupColor(int state) {

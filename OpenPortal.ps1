@@ -322,7 +322,7 @@ function Invoke-Phase1 {
     $pyArgs = @($provisioner, "--serial", $script:Serial, "--persistent-wireless-adb",
                 "--attempts", $Attempts, "--log-dir", $logDir)
     $pyArgs += "--skip-build"
-    # The provisioner ticks this phase's four steps on the Portal's checklist, counts
+    # The provisioner ticks this phase's five steps on the Portal's checklist, counts
     # the Portal down before each restart and shows the checklist again right after
     # it, so it needs the app's package.
     if ($script:SetupScreenLive) { $pyArgs += @("--screen-package", $script:SetupScreenPackage, "--screen-steps") }
@@ -499,7 +499,7 @@ function Invoke-Phase3 {
                 "--attempts", $Attempts, "--log-dir", $logDir)
     $pyArgs += "--skip-build"
     # This run restarts the Portal too: the provisioner counts it down and puts the
-    # checklist back after each restart. Phase 1 owns the four root-work steps, so
+    # checklist back after each restart. Phase 1 owns the five root-work steps, so
     # this one ticks none of them.
     if ($script:SetupScreenLive) { $pyArgs += @("--screen-package", $script:SetupScreenPackage) }
 
@@ -702,7 +702,7 @@ function Set-PresenceMessengerTrust {
                 "--attempts", $Attempts, "--log-dir", $logDir)
     $pyArgs += "--skip-build"
     # This patch restarts the Portal as well, so the provisioner counts it down and
-    # puts the checklist back after each restart; the four root-work steps stay with
+    # puts the checklist back after each restart; the five root-work steps stay with
     # phase 1.
     if ($script:SetupScreenLive) { $pyArgs += @("--screen-package", $script:SetupScreenPackage) }
     try {
@@ -1173,7 +1173,7 @@ $PhaseCatalogue = @(
     @{ n = 3; label = "Phase 3 - grant the Google apps their signature|privileged permissions"; needsBuild = $true;  deps = @("python");                                  run = { Invoke-Phase3 } },
     @{ n = 4; label = "Phase 4 - allow Play Store installs + verify Google Services";           needsBuild = $false; deps = @();                                           run = { Invoke-Phase4 } },
     @{ n = 5; label = "Phase 5 - genuine Messenger (no rename/re-sign workaround)";             needsBuild = $true;  deps = @("python", "java", "apksig");                 run = { Invoke-Phase5 } },
-    @{ n = 6; label = "Phase 6 - block Meta's OTA updates (on-device DNS guard)";               needsBuild = $false; deps = @();                                           run = { Invoke-Phase6 } },
+    @{ n = 6; label = "Phase 6 - block Meta's OTA updates (on-device DNS guard)";               needsBuild = $false; deps = @();                                           run = { Invoke-Phase6 }; heading = "Blocking Meta's updates first" },
     @{ n = 7; label = "Phase 7 - allow Meta's OTA updates again (turn the guard off)";          needsBuild = $false; deps = @();                                           run = { Invoke-Phase7 } }
 )
 $KnownPhases = @($PhaseCatalogue | ForEach-Object { $_.n })
@@ -1181,34 +1181,35 @@ $KnownPhases = @($PhaseCatalogue | ForEach-Object { $_.n })
 # guard, so it is not part of the default set.
 $DefaultPhases = @(1, 2, 3, 4, 5, 6)
 
-# What the Portal's screen shows for each phase. A phase either shows one step (Text
-# and Detail) or names its own steps, each with the key its phase ticks it by.
+# What the Portal's screen shows for each phase: the phase's own item, named here,
+# with its steps as the item's children when it names them. A named step carries the
+# key its phase ticks it by.
 $ScreenText = @{
-    1 = @{ Steps = (New-ExploitChecklistSteps) }
-    2 = @{ Steps = @(
+    1 = @{ Item = "Getting root access"; Steps = (New-ExploitChecklistSteps) }
+    2 = @{ Item = "Installing the Google stack"; Steps = @(
         @{ Key = "framework"; Text = "Install the Google framework"; Detail = "The framework and its account manager go in first." }
         @{ Key = "services";  Text = "Install Google Services";      Detail = "Google Services is the large one; this can take a few minutes." }
         @{ Key = "store";     Text = "Install the Play Store";       Detail = "The store goes in as a bundle of parts." }
     ) }
-    3 = @{ Steps = @(
+    3 = @{ Item = "Fixing the app permissions"; Steps = @(
         @{ Key = "grant"; Text = "Apply the permission fix";    Detail = "This uses the exploit and restarts the Portal." }
         @{ Key = "check"; Text = "Check it survived a restart"; Detail = "The Portal must come back with the fix still in place." }
     ) }
-    4 = @{ Steps = @(
+    4 = @{ Item = "Opening up the Play Store"; Steps = @(
         @{ Key = "allow"; Text = "Allow Play Store installs"; Detail = "This turns Meta's app verifier off." }
         @{ Key = "check"; Text = "Check Google services";     Detail = "Both Google apps must still hold their permission." }
     ) }
-    5 = @{ Steps = @(
+    5 = @{ Item = "Installing Messenger"; Steps = @(
         @{ Key = "fix";     Text = "Apply the Messenger fix"; Detail = "This uses the exploit, so the Portal may restart." }
         @{ Key = "install"; Text = "Install Messenger";       Detail = "You are asked first; installing takes a moment." }
     ) }
-    6 = @{ Steps = @(
+    6 = @{ Item = "Setting up the DNS guard"; Steps = @(
         @{ Key = "install"; Text = "Install the DNS guard"; Detail = "The guard is a small app on the Portal." }
         @{ Key = "enable";  Text = "Turn the block on";     Detail = "If the Portal asks to allow a VPN connection, tap Allow." }
         @{ Key = "check";   Text = "Check it is blocking";  Detail = "The Portal must stop resolving Meta's update name." }
     ) }
     7 = @{ Steps = @(
-        @{ Key = "allow"; Text = "Allowing Meta's firmware updates again"; Detail = "This step is quick." }
+        @{ Key = "allow"; Text = "Allowing Meta's updates again"; Detail = "This step is quick." }
     ) }
 }
 
@@ -1233,7 +1234,7 @@ $selected = @($PhaseCatalogue | Where-Object { $wanted.ContainsKey($_.n) } | For
 $selectedBuilds = @($PhaseCatalogue | Where-Object { $wanted.ContainsKey($_.n) -and $_.needsBuild }).Count -gt 0
 $selectedDeps = @($PhaseCatalogue | Where-Object { $wanted.ContainsKey($_.n) } | ForEach-Object { $_.deps } | Select-Object -Unique)
 $script:SetupScreenSteps = New-SetupScreenSteps -Catalogue $PhaseCatalogue -Wanted $wanted -ScreenText $ScreenText
-# The guard is set up before any phase runs, so its steps lead the checklist.
+# The guard is set up before any phase runs, so its group leads the checklist.
 if ($wanted.ContainsKey(6)) {
     $script:SetupScreenSteps = @(
         @($script:SetupScreenSteps | Where-Object { $_.Phase -eq 6 }) +

@@ -644,18 +644,21 @@ function Start-OtaPhase {
 # keeps saying what that step does while it shows how far the long wait has got.
 function Set-OtaScreenProgress {
     param([string]$Text)
-    $active = @($script:SetupScreenSteps | Where-Object { $_.State -eq "active" })
-    if ($active.Count -eq 0) { return }
-    $own = $script:OtaStepDetail[$active[0].Key]
-    $active[0].Detail = "$own  $Text"
+    $active = Get-SetupScreenActiveStep
+    if (-not $active) { return }
+    $own = $script:OtaStepDetail[$active.Key]
+    $active.Detail = "$own  $Text"
     Update-SetupScreen
 }
 
 # The Portal's checklist when a run works: the last step is marked done and the
 # screen is taken away, so the Portal goes back to its normal screen.
 function Complete-OtaScreen {
-    foreach ($step in $script:SetupScreenSteps) {
-        if ($step.State -eq "active") { $step.State = "done" }
+    foreach ($phase in $script:SetupScreenSteps) {
+        $items = if ($phase.Items.Count -gt 0) { $phase.Items } else { @($phase) }
+        foreach ($step in $items) {
+            if ($step.State -eq "active") { $step.State = "done" }
+        }
     }
     $script:ScreenSettled = $true
     Complete-SetupScreen
@@ -840,22 +843,19 @@ try {
         "Done!  Your Portal is back on the older firmware."
     }
 
-    # The Portal's screen headings. This run is an update or a revert, never a
-    # setup, so neither heading may say "setup".
+    # The Portal's screen title. This run is an update or a revert, never a setup,
+    # so the title may not say "setup".
     if ($script:FirmwareWord -eq "newer") {
         $script:SetupScreenTitle = "Updating your Portal to the newer firmware"
-        $script:SetupScreenGroup = "Update steps"
     } elseif ($script:FirmwareWord -eq "same") {
         $script:SetupScreenTitle = "Putting the same firmware on your Portal"
-        $script:SetupScreenGroup = "Reinstall steps"
     } else {
         $script:SetupScreenTitle = "Putting your Portal back on the older firmware"
-        $script:SetupScreenGroup = "Revert steps"
     }
 
-    # The Portal's checklist: one step per phase of this run, in the order the run
-    # performs them. The label is the console heading, and the text and detail are
-    # what the Portal shows.
+    # The Portal's checklist: one group per phase of this run, in the order the run
+    # performs them. A phase shows one item of its own, or the item named here with
+    # its steps as children.
     $script:OtaPhaseCatalogue = @(
         @{ n = 1; label = "Finding the Portal" }
         @{ n = 2; label = "Finding this PC's address on the Portal's network" }
@@ -871,8 +871,8 @@ try {
         3 = @{ Text = "Starting the update server on this PC"; Detail = "The server reads the firmware file first, which can take a moment." }
         4 = @{ Text = "Giving the Portal a way back in"; Detail = "The Portal may restart while this runs." }
         5 = @{ Text = "Pointing the Portal at this PC"; Detail = "If the Portal asks to allow a VPN connection, tap Allow." }
-        6 = @{ Steps = (New-ExploitChecklistSteps) }
-        7 = @{ Steps = @(
+        6 = @{ Item = "Getting root access"; Steps = (New-ExploitChecklistSteps -CleanBootOnly) }
+        7 = @{ Item = "Downloading and installing the firmware"; Steps = @(
             @{ Key = "download"; Text = "Download the firmware"; Detail = "Usually 10 to 20 minutes, but it can take longer on slow connections." }
             @{ Key = "install";  Text = "Install it";            Detail = $script:OtaWaitDetail }
             @{ Key = "finish";   Text = "Finish the install";    Detail = "The Portal restarts onto the $script:FirmwareWord build to finish." }
@@ -928,7 +928,7 @@ try {
         $pyArgs = @($script:Provisioner, "--serial", $script:Serial, "--persistent-wireless-adb",
                 "--attempts", 3, "--log-dir", $adbLogDir, "--skip-build")
         # This run restarts the Portal too: the provisioner counts it down and puts
-        # the checklist back after each restart; the four root-work steps stay with
+        # the checklist back after each restart; the five root-work steps stay with
         # the phase that does the exploit.
         if ($script:SetupScreenLive) { $pyArgs += @("--screen-package", $script:SetupScreenPackage) }
         $r = Invoke-Provisioner -PyArgs $pyArgs -LogDir $adbLogDir
@@ -1015,7 +1015,7 @@ try {
     New-Item -ItemType Directory -Force -Path $otaLogDir | Out-Null
     $pyArgs = @($script:Provisioner, "--serial", $script:Serial, "--ota-prep",
             "--attempts", 3, "--log-dir", $otaLogDir, "--skip-build")
-    # This phase does the root work, so the provisioner ticks its four steps on the
+    # This phase does the root work, so the provisioner ticks its five steps on the
     # Portal's checklist as well as counting the Portal down before each restart.
     if ($script:SetupScreenLive) { $pyArgs += @("--screen-package", $script:SetupScreenPackage, "--screen-steps") }
     $r = Invoke-Provisioner -PyArgs $pyArgs -LogDir $otaLogDir

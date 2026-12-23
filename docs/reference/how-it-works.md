@@ -118,35 +118,44 @@ unless it is asked for by name.
 
 While the launcher works, the Portal's own screen shows a checklist: plain-English steps for
 the chosen phases, ticked off as each one finishes, with a short line underneath while a step
-is running. A step the user declined is shown struck through rather than ticked. A phase that
-does several things shows a step for each of them, so the screen says which part of the work
-is running: the three installs of phase 2, the two halves of the permission fix and of the
-Messenger patch, and the DNS guard's install, switch-on and check.
-The guard's steps lead the list, because the guard is asked about and set up before any phase
-runs.
+is running. A step the user declined is shown struck through rather than ticked. The checklist
+has one group per phase, and each group holds the phase's own item with its steps indented
+under it, so the screen says which part of the work is running: the three installs of phase 2,
+the two halves of the permission fix and of the Messenger patch, and the DNS guard's install,
+switch-on and check. The numbered groups are headed with the short numbered form: Phase 1 to
+Phase 5, and Phase 7 when that phase is chosen. The revert script heads its groups with its
+own labels, the wording it prints in its window, because its phases have no numbers. The
+guard's group leads the list, headed "Blocking Meta's updates first" rather than a number,
+because the guard is asked about and set up before any phase runs.
 It is the small app built from `portal-root-kiosk-satellite-main\setup-screen`.
 The launcher installs it after it finds the Portal and before the phases run, and removes it
 again at the end of a successful run, so the Portal goes back to its normal screen.
 
-The root work in the first phase is the part that restarts the Portal, so that phase shows
-four steps of its own rather than one: "Gain root", "Cleanup reboot", "Verification boot #1"
-and "Verification boot #2". Only the run that does that work ticks them, and any of the four it
-does not need is ticked off before the run finishes, so none is left running. The revert
-script's exploit phase shows the same four steps.
+The root work in the first phase is the part that restarts the Portal, so that phase's item,
+"Getting root access", shows five steps of its own rather than one: "Starting from a clean
+boot", "Setting up the wireless recovery channel", "Keeping ADB alive across restarts",
+"Restarting to apply the changes" and "Restarting to check the changes stick". Only the run
+that does that work ticks them, and any of the five it does not need is ticked off before the
+run finishes, so none is left running. The revert script's exploit phase shows the same five
+steps.
 
 Every other run the scripts start while the checklist is up still announces its restarts: the
 provisioner counts the Portal down on the screen before each one, prints a line in the script's
 window for each count, and shows the checklist again as soon as the Portal answers after the
-restart, instead of waiting for the screen to come back by itself. A restart that is one of the
-checklist's own steps counts from three and carries no reason line, because the screen already
-says what that step does; a restart the checklist does not name carries a short reason under
-the count and counts from ten, so the screen says why the Portal is going dark. A count the
-Portal has not answered for a few seconds gives way to a message telling the user to hold the
-power button to shut the Portal down normally and turn it back on, which the run's next update
-replaces with whatever is current. That covers the runs that set up the wireless recovery
-channel, grant the permissions and patch Messenger, and the smaller runs the provisioner
-starts inside them. A run that does not do the root work ticks none of the four steps, so the
-first phase's steps are not disturbed.
+restart, instead of waiting for the screen to come back by itself. The run that makes the
+restart decides how long a count is and whether it carries a reason line, not the wording on
+the checklist: a restart that belongs to a step the run itself owns and ticks counts from three
+and carries no reason line, because the screen already says what that step does, while a
+restart made by a run that does not own the step carries a short reason under the count and
+counts from ten, so the screen says why the Portal is going dark. A nested run's clean boot
+shows the difference: phase 1's group names that restart as "Starting from a clean boot", but
+the nested run does not own that step, so its countdown carries a reason and counts from ten. A
+count the Portal has not answered for a few seconds gives way to a message telling the user to
+hold the power button to shut the Portal down normally and turn it back on, which the run's
+next update replaces with whatever is current. That covers the runs that set up the wireless
+recovery channel, grant the permissions and patch Messenger, and the smaller runs the
+provisioner starts inside them. A run that does not do the root work ticks none of the five
+steps, so the first phase's steps are not disturbed.
 
 The screen is a display apart from one question, and the user otherwise only talks to the
 script. It remembers its last state and comes back by itself after a reboot while the run is
@@ -167,9 +176,9 @@ checklist is never allowed to fail the setup.
 
 The firmware revert script in `ota-server` shows the same screen for its own phases, headed with
 what that run is doing, a revert, an update, or putting the same build back on, rather than
-setup. Its last phase shows three steps of its own, downloading the firmware, installing it and
-finishing the install, with the live download and install percentages under the step that is
-running. It takes the screen away the same way when a run works.
+setup. Its last phase's item is "Downloading and installing the firmware", with the download,
+the install and the finish as its steps, and the live download and install percentages under
+the step that is running. It takes the screen away the same way when a run works.
 
 ## Why the provisioner stays
 
