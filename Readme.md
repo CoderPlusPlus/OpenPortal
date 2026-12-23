@@ -6,7 +6,9 @@ Meta quietly walked away from the Portal, and a lot of what made the device usef
 with it. OpenPortal puts the missing pieces back: it sets up Google Play Services and the
 Play Store, and it installs the **standard Facebook Messenger** app — the same build you'd
 get from an app store, not a patched copy — so it updates like a normal app instead of
-needing to be patched by hand.
+needing to be patched by hand. It can also stop the Portal from updating itself, so a later
+Meta update can't undo the work, and it can put the Portal back on its older firmware if an
+update has already broken things.
 
 ## Disclaimer
 USE AT YOUR OWN RISK.  I AM NOT RESPONSIBLE IF THE SCRIPT RESULTS IN A BRICKED DEVICE!
@@ -58,9 +60,31 @@ Before you start, gather these:
 
    If any of these are missing, the script will tell you exactly which one it needs.
 
-The script fetches its own helper tools (adb, Java, Python, a small library for reading
-app signatures, and simpleperf) automatically, and it can download Messenger by itself
-too — so those four Google files are the only things you have to gather by hand.
+The script fetches its own helper tools (adb, Java, Python, and a small library for reading
+app signatures) automatically, and it can download Messenger by itself too — so those four
+Google files are the only things you have to gather by hand.
+
+### Keep the Portal from updating itself during its first setup
+
+A Portal that has just been set up, or just been factory reset, checks for a firmware update as
+soon as it joins Wi-Fi — during its own first-time setup, before this tool can run on it.  If it
+finds one, it may install it, and a firmware update can undo the work this tool does.
+
+You can stop that with a DNS service that can rewrite names.  NextDNS is a good free choice (its
+free plan covers about 300,000 lookups a month).  Add rewrites for both of these names, pointed
+at any address that is not Facebook's — your own computer's address works fine:
+
+- portalupdates.facebook.com
+- graph.facebook.com
+
+The rewrites only help if the Portal asks NextDNS, and a Portal that has not been set up yet
+uses whatever DNS its Wi-Fi network hands it.  NextDNS's setup page lists the two DNS server
+addresses for your profile; put those in your router's DNS settings before you connect the
+Portal, so the Portal's lookups go through NextDNS from the moment it joins the Wi-Fi.
+
+With those in place, the Portal's setup looks for the update, cannot reach it, and carries on
+without one.  Once this tool has run and the DNS guard is on, the Portal blocks the updates by
+itself, so the rewrites are only needed for that first setup.
 
 ### Steps
 
@@ -71,7 +95,13 @@ too — so those four Google files are the only things you have to gather by han
 3. Watch the Portal's screen — a **"Allow USB debugging?"** prompt will appear. Tap
    **Allow** (tick "always allow" if offered).
 4. On your PC, open this folder and **double-click `OpenPortal.cmd`**.
-5. For the most part, the script just does its thing.  Towards the end it will ask you if you 
+5. For the most part, the script just does its thing.  Before it starts the work it asks
+   whether to block Meta's firmware updates with an on-board DNS guard; say yes to keep the
+   Portal from updating itself and undoing the work, and the guard is set up right then, so
+   every step after that runs protected.  If you want Meta's updates back later, open a
+   Command Prompt in this folder and run `OpenPortal.cmd -Phases 7`; that runs only the step
+   that turns the block off.
+   Towards the end it will ask you if you 
    want to install Facebook Messenger.  This is because an app on the Portal uses the same-named
    permission as Messenger does and that breaks installing Messenger.  So we add Messenger's cert
    to that app's previous certs so that Messenger install is allowed.  You don't have to install
@@ -79,6 +109,10 @@ too — so those four Google files are the only things you have to gather by han
    a few times in order to get the exploit to work, so its screen will go dark and come back. 
    That's expected behavior and is nothing to worry about.  It may reboot many times. Just watch 
    the script output for errors.
+   While it works, the Portal's own screen shows a live checklist of the steps, so you can see
+   where it is even while it restarts.  When the setup finishes, the Portal goes back to its
+   normal screen; if a step fails, or you stop the run early, the Portal's screen shows what
+   happened until a later successful run cleans it up.
 6. When you see the box that says **"Done!  Your Portal has been opened!"**, the script is finished
    and Play Store is installed and ready to use!
    
@@ -100,18 +134,35 @@ away.  I've personally tested Google Home, Photos, YouTube, YouTube Music, Spoti
 
 If you run into problems, please open an issue on GitHub and I'll do my best to help!
 
+### If a Meta update already broke your Portal
+
+If the Portal took a firmware update and Google Play stopped working, you can put the Portal
+back on the older firmware it was built for.  That is a separate tool in the **`ota-server`**
+folder: its readme (`ota-server\README.txt`) says where to put the firmware file and how to
+run it.
+
+### If you need to factory reset your Portal
+
+With Meta's updates blocked, the Portal's own factory reset in Settings cannot finish, because
+it asks Facebook to sign in first.  There is a way that needs no account and no network, and it
+works with the Portal switched on and sitting at its home screen: hold the **Volume Down**
+button, and hold the **Power** button as well, keeping both held until a **Factory reset** button
+appears on screen.  Press that button and the Portal wipes itself back to a fresh setup.  A
+quick tap of **Power** on its own only turns the screen off; both buttons have to be held
+together.  You can run OpenPortal again afterwards to set it up.
+
 ## Special Thanks and Licenses
 
 I'd like to give a heartfelt thanks to all of the devs that contributed to the tools that Open Portal uses.  Without their hard work, getting Google Play working on the portal wouldn't be possible.  Thank you!
 
 OpenPortal stands on the work of the projects below.  Each is listed with the credit it asks for and a link to its home.
 
-**portal-root-kiosk-satellite** — the root exploit and provisioning tool that does the real work.  It includes a port of the public GhostLock exploit (CVE-2026-43499).
+**portal-root-kiosk-satellite** — the provisioning tool that does the real work on the device.  It carries two root mechanisms: a port of the public GhostLock exploit (CVE-2026-43499), which serves the later Portal models, and OpenPortal's own exploit for the first-generation models (the corepattern route, under `exploit-corepattern`).
 
 Licensed under the **Apache License 2.0** · © jxlarrea (Kiosk Satellite)
 https://github.com/jxlarrea/portal-root-kiosk-satellite
 
-*Modified for OpenPortal: `exploit/src/fops.c` and `tools/provision_portal.py` in this project were changed to add the permission-grant steps OpenPortal relies on.*
+*Modified for OpenPortal: the provisioning tool, the exploit sources and the small on-device tools in this project were changed to add the steps OpenPortal relies on.*
 
 **KernelSnitch** — the timing side-channel technique the exploit uses to work its way around the kernel.
 
@@ -149,10 +200,5 @@ https://adoptium.net/
 
 Licensed under the **Python Software Foundation License** · © Python Software Foundation
 https://www.python.org/
-
-**simpleperf** — finds the kernel's memory layout before the exploit runs.
-
-Licensed under the **Apache License 2.0** · © The Android Open Source Project
-https://android.googlesource.com/platform/prebuilts/simpleperf
 
 The full text of every license listed above is in the **`THIRD-PARTY-NOTICES.md`** file next to this Readme.  OpenPortal's own code is released into the public domain under the **Unlicense** — see the **`LICENSE`** file.

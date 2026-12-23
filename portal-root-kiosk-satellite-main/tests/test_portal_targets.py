@@ -13,7 +13,7 @@ from portal_targets import TARGETS, find_target  # noqa: E402
 
 class PortalTargetSelectionTest(unittest.TestCase):
     def test_every_supported_build_selects_only_its_exact_target(self) -> None:
-        self.assertEqual(len(TARGETS), 7)
+        self.assertEqual(len(TARGETS), 9)
         for target in TARGETS:
             selected = find_target(
                 target.device,
@@ -51,14 +51,10 @@ class PortalTargetSelectionTest(unittest.TestCase):
         self.assertTrue(terry.system_theme_uid1000_required)
 
         self.assertEqual(aloha.key, "portal-plus-aloha-1041515800015050")
-        self.assertEqual(aloha.stack_route, "ptrace")
-        self.assertTrue(aloha.bundled_simpleperf)
+        self.assertEqual(aloha.root_route, "corepattern")
+        self.assertIn("1041515800015050", aloha.fingerprint)
         self.assertTrue(aloha.shell_root_package_actions)
-        self.assertEqual(aloha.reclaim_pairs, 256)
-        self.assertEqual(aloha.reclaim_sends, 256)
-        self.assertEqual(aloha.exploit_timeout_seconds, 300)
-        self.assertEqual(aloha.post_root_timeout_seconds, 0)
-        self.assertFalse(aloha.recover_watch_result_after_disconnect)
+        self.assertEqual(aloha.corepattern_timeout_seconds, 900)
         self.assertEqual(
             aloha.uid1000_host_package,
             "com.facebook.alohasdk.virtualcameramanager",
@@ -174,14 +170,6 @@ class PortalTargetSelectionTest(unittest.TestCase):
         portal = targets["portal-10-aloha-1041515800015050"]
         self.assertTrue(portal_plus.meta_accounts_package_bootstrap)
         self.assertTrue(portal.meta_accounts_package_bootstrap)
-        self.assertEqual(portal.kgsl_reclaim_allocations, 8192)
-        self.assertEqual(portal_plus.kgsl_reclaim_allocations, 8192)
-        self.assertEqual(portal.kgsl_reclaim_retry_allocations, 0)
-        self.assertEqual(portal_plus.kgsl_reclaim_retry_allocations, 4096)
-        self.assertEqual(portal.mm_recycle_slabs, 40)
-        self.assertEqual(portal_plus.mm_recycle_slabs, 40)
-        self.assertEqual(portal.mm_recycle_retry_slabs, 0)
-        self.assertEqual(portal_plus.mm_recycle_retry_slabs, 20)
         self.assertEqual(portal.debloat_component_profile, "full")
         self.assertEqual(
             portal_plus.debloat_component_profile,
@@ -204,22 +192,10 @@ class PortalTargetSelectionTest(unittest.TestCase):
             "device",
             "fingerprint",
             "kernel",
-            "preload_name",
-            "make_target",
-            "kaslr_pc_offsets",
-            "stack_route",
-            "memstart_strategy",
-            "bundled_simpleperf",
-            "route_delay_usec",
-            "proc_uid_sentinel",
-            "kgsl_reclaim",
-            "kgsl_reclaim_allocations",
-            "mm_recycle_slabs",
-            "reclaim_pairs",
-            "reclaim_sends",
+            "root_route",
+            "buffer_root_staged_sources",
             "uid1000_host_package",
             "uid1000_host_label",
-            "buffer_root_staged_sources",
             "uid1000_data_directory",
             "uid1000_helper_make_target",
             "uid1000_helper_artifact",
@@ -239,10 +215,58 @@ class PortalTargetSelectionTest(unittest.TestCase):
             "presence_runtime_keys",
             "presence_full_sensor_width",
             "ota_packages",
+            "corepattern_timeout_seconds",
         ):
             self.assertEqual(
                 getattr(portal, field), getattr(portal_plus, field), field
             )
+
+    def test_aloha_targets_use_the_corepattern_route_with_both_fingerprints(
+        self,
+    ) -> None:
+        aloha = [target for target in TARGETS if target.device == "aloha"]
+        self.assertEqual(len(aloha), 4)
+        old_fingerprint = (
+            "Facebook/aloha_prod/aloha:9/PKQ1.191202.001/"
+            "1041515800015050:user/prod-keys"
+        )
+        new_fingerprint = (
+            "Facebook/aloha_prod/aloha:9/PKQ1.191202.001/"
+            "1041552900018050:user/prod-keys"
+        )
+        by_key = {target.key: target for target in aloha}
+        expected = {
+            "portal-plus-aloha-1041515800015050": (old_fingerprint, "Portal+"),
+            "portal-plus-aloha-1041552900018050": (new_fingerprint, "Portal+"),
+            "portal-10-aloha-1041515800015050": (old_fingerprint, "Portal"),
+            "portal-10-aloha-1041552900018050": (new_fingerprint, "Portal"),
+        }
+        self.assertEqual(set(by_key), set(expected))
+        for key, (fingerprint, model) in expected.items():
+            target = by_key[key]
+            self.assertEqual(target.root_route, "corepattern")
+            self.assertEqual(target.fingerprint, fingerprint)
+            self.assertEqual(target.product_models, (model,))
+            self.assertEqual(target.kernel, "4.4.153+")
+            self.assertEqual(target.corepattern_timeout_seconds, 900)
+            self.assertIs(find_target("aloha", fingerprint, model), target)
+            self.assertIsNone(
+                find_target("aloha", fingerprint + ".other", model)
+            )
+            self.assertEqual(target.preload_name, "")
+            self.assertEqual(target.make_target, "")
+            self.assertEqual(target.kaslr_pc_offsets, ())
+            self.assertEqual(target.exploit_env, {})
+            self.assertFalse(target.bundled_simpleperf)
+            self.assertFalse(target.kgsl_reclaim)
+            self.assertEqual(target.reclaim_pairs, 64)
+            self.assertEqual(target.proc_uid_sentinel, "run_as")
+
+    def test_other_targets_keep_the_ghostlock_route(self) -> None:
+        for target in TARGETS:
+            if target.device == "aloha":
+                continue
+            self.assertEqual(target.root_route, "ghostlock", target.key)
 
     def test_portal_plus_model_guard_is_enforced(self) -> None:
         for target in TARGETS:
