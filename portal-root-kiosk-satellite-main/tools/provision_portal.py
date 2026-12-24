@@ -149,6 +149,9 @@ REMOTE_WIPE_COMPONENTS = (
 COREPATTERN_EXPLOIT_LOCAL = ROOT / "exploit-corepattern/build/portal-exploit"
 COREPATTERN_PACKAGES_LOCAL = ROOT / "exploit-corepattern/build/portal-packages"
 COREPATTERN_EXPLOIT_REMOTE = "/data/local/tmp/portal-exploit"
+COREPATTERN_EXPLOIT_DIRECTORY = COREPATTERN_EXPLOIT_REMOTE.rsplit("/", 1)[0]
+COREPATTERN_EXPLOIT_PROCESS = COREPATTERN_EXPLOIT_REMOTE.rsplit("/", 1)[-1]
+COREPATTERN_EXPLOIT_SECONDS = 1500
 COREPATTERN_PACKAGES_REMOTE = "/data/local/tmp/portal-packages"
 COREPATTERN_PACKAGES_WARM_REMOTE = "/data/local/tmp/portal-packages.warm"
 COREPATTERN_ADB_BOOT_LOCAL = ROOT / "exploit-corepattern/build/portal-adb-boot"
@@ -182,6 +185,7 @@ COREPATTERN_PACKAGES_DUMP_REMOTE = "/data/local/tmp/portal-packages.dump"
 # This exact exploit line marks the stage 5 writes as landed, just before the child crash.
 COREPATTERN_ARMED_MARKER = "[+] stage 5: /sys/fs/selinux/enforce reads '0'"
 COREPATTERN_POLL_SECONDS = 3
+COREPATTERN_PIDOF_ATTEMPTS = 3
 # Privileged actions the corepattern route has not ported; the GhostLock route still runs them.
 COREPATTERN_UNPORTED_ACTIONS = (
     "audio",
@@ -205,6 +209,20 @@ COREPATTERN_UNPORTED_ACTIONS = (
 )
 # Actions that exist only on the corepattern route; the GhostLock route cannot run them.
 GHOSTLOCK_UNSUPPORTED_ACTIONS = ("ota_prep",)
+# Actions a permission-grants run's own pass confirms, so they alone do not
+# force the two-restart verification. A wireless ADB property the run installs
+# is verified separately.
+GRANT_PASS_CONFIRMED_ACTIONS = frozenset(
+    {
+        "permission_grants",
+        "permission_grants_dump",
+        "permission_grants_restore",
+        "ota_prep",
+        "persistent_wireless_adb",
+        "disable_adb_auth_timeout",
+        "restore_adb_auth_timeout",
+    }
+)
 PACKAGE_STATE_SETTLE_SECONDS = 15
 DEBLOAT_PACKAGES = (
     "com.facebook.aloha.analytics",
@@ -385,7 +403,6 @@ class PortalProvisioner:
         meta_accounts_auth_only: bool = False,
         meta_accounts_finalize_only: bool = False,
         permission_grants: bool = False,
-        permission_grant_rules: str | None = None,
         permission_grant_packages: str | None = None,
         permission_grant_host: str | None = None,
         permission_grant_cert: str | None = None,
@@ -464,7 +481,6 @@ class PortalProvisioner:
         self.meta_accounts_auth_only = meta_accounts_auth_only
         self.meta_accounts_finalize_only = meta_accounts_finalize_only
         self.permission_grants = permission_grants
-        self.permission_grant_rules = permission_grant_rules
         self.permission_grant_packages = permission_grant_packages
         self.permission_grant_host = permission_grant_host
         self.permission_grant_cert = permission_grant_cert
@@ -668,6 +684,25 @@ class PortalProvisioner:
             and not self.adb_framework_boot_configured
         )
 
+    def persistent_wireless_adb_install_requested(
+        self, persistent_port: str
+    ) -> bool:
+        """Return whether this run installs the persistent wireless ADB property.
+
+        Every privileged run sets the channel up when it is missing, except a
+        permission-grants or ota-prep run, which installs it only when the user
+        asked for it by name.
+        """
+        return bool(
+            not self.adb_framework_only
+            and self.privileged_requested()
+            and persistent_port != "5555"
+            and (
+                self.persistent_wireless_adb
+                or (not self.permission_grants and not self.ota_prep)
+            )
+        )
+
     # Runs that keep the wireless and framework bootstraps in their own phases
     # instead of one pass: a later action, or the wireless-only first half.
     def later_bootstrap_action_requested(self) -> bool:
@@ -683,6 +718,39 @@ class PortalProvisioner:
             or self.optimize_presence
             or self.presence_fps_cap is not None
             or self.permission_grants
+        )
+
+    def wireless_adb_bootstrap_split_requested(self) -> bool:
+        """Return whether the wireless bootstrap runs as its own phase.
+
+        A permission-grants or ota-prep run carries the property in its own
+        helper pass, so it does not split the wireless bootstrap into a
+        separate phase.
+        """
+        return bool(
+            self.persist_wireless_adb
+            and self.target
+            and self.target.audio_installer_credentials
+            and not self.wireless_adb_only
+            and not self.adb_framework_only
+            and not self.permission_grants
+            and not self.ota_prep
+            and self.later_bootstrap_action_requested()
+        )
+
+    def grant_run_needs_reboot_verification(self) -> bool:
+        """Return whether a requested action needs the two-restart verification.
+
+        The grant pass confirms the grant result, the update preparation and
+        the ADB auth timeout by itself. A wireless ADB property this run
+        installs still needs its restarts checked and recorded, and every
+        other action, including the ADB framework boot install, is confirmed
+        only by verify_across_two_reboots.
+        """
+        return bool(
+            set(self.requested_actions()) - GRANT_PASS_CONFIRMED_ACTIONS
+            or self.adb_framework_boot_install_requested()
+            or self.persist_wireless_adb
         )
 
     def adb_framework_boot_preflight(self) -> bool:
@@ -877,11 +945,32 @@ class PortalProvisioner:
             if name not in self.screen_steps_done:
                 self.screen_step(name, "done")
 
+    def minimum_reboots(self) -> int:
+        """Return the fewest restarts a successful run makes."""
+        if not self.privileged_requested():
+            if set(self.requested_actions()) <= {
+                "install_kiosk_satellite",
+                "kiosk_permissions",
+                "disable_adb_auth_timeout",
+                "restore_adb_auth_timeout",
+                "system_theme_control",
+            }:
+                return 0
+            return 2
+        if self.ota_prep:
+            return 1
+        if (
+            self.permission_grants
+            and not self.grant_run_needs_reboot_verification()
+        ):
+            return 2
+        return 3
+
     def clean_boot_countdown_reason(self) -> str:
         """Say why the run makes the clean boot, and how many restarts the run makes."""
         if self.ota_prep:
             return "Loading the exploit"
-        if self.permission_grants:
+        if self.minimum_reboots() == 2:
             return "Loading the exploit. The Portal will restart twice."
         return "Loading the exploit. The Portal will restart three times."
 
@@ -1241,6 +1330,8 @@ class PortalProvisioner:
             "disable_camera_light",
             "restore_camera_light",
             "permission_grants",
+            "permission_grants_dump",
+            "permission_grants_restore",
             "ota_prep",
         ):
             if getattr(self, name):
@@ -2204,19 +2295,7 @@ class PortalProvisioner:
                 self.corepattern_unsupported_actions()
                 + self.ghostlock_unsupported_actions()
             ),
-            "minimum_reboots": (
-                3
-                if self.privileged_requested()
-                else 0
-                if set(actions) <= {
-                    "install_kiosk_satellite",
-                    "kiosk_permissions",
-                    "disable_adb_auth_timeout",
-                    "restore_adb_auth_timeout",
-                    "system_theme_control",
-                }
-                else 2
-            ),
+            "minimum_reboots": self.minimum_reboots(),
             "host_tools": {
                 name: shutil.which(name) is not None
                 for name in ("adb", "make", "python3")
@@ -3844,6 +3923,8 @@ class PortalProvisioner:
             "disable_camera_light",
             "restore_camera_light",
             "permission_grants",
+            "permission_grants_dump",
+            "permission_grants_restore",
             "ota_prep",
             "system_theme_control",
         }
@@ -4723,7 +4804,12 @@ class PortalProvisioner:
         # system_server credential so it can read and write system_data_file.
         private_permission_grants_action = (
             self.permission_grants
-            and self.requested_actions() == {"permission_grants": True}
+            and set(self.requested_actions())
+            <= {
+                "permission_grants",
+                "permission_grants_dump",
+                "permission_grants_restore",
+            }
         )
         preserve_shell_domain = (
             self.target.shell_root_package_actions
@@ -4924,10 +5010,6 @@ class PortalProvisioner:
                 environment["GHOSTLOCK_PERMISSION_GRANTS_DUMP"] = "1"
             if self.permission_grants_restore:
                 environment["GHOSTLOCK_PERMISSION_GRANTS_RESTORE"] = "1"
-            if self.permission_grant_rules:
-                environment["GHOSTLOCK_PERMISSION_GRANT_RULES"] = (
-                    self.permission_grant_rules
-                )
             if self.permission_grant_packages:
                 environment["GHOSTLOCK_PERMISSION_GRANT_PACKAGES"] = (
                     self.permission_grant_packages
@@ -5190,14 +5272,6 @@ class PortalProvisioner:
                 True,
             )
         if self.permission_grants:
-            expected_markers["permission_grants_helper"] = (
-                "UID1000 camera LED helper install",
-                True,
-            )
-            expected_markers["permission_grants_hook"] = (
-                "Battery ART boot hook",
-                True,
-            )
             expected_markers["permission_grants_action"] = (
                 "UID1000 permission grants action",
                 True,
@@ -5615,25 +5689,67 @@ class PortalProvisioner:
             flush=True,
         )
 
+    def corepattern_exploit_running(self) -> bool:
+        """Report whether the exploit process runs, retrying a read that cannot answer.
+
+        pidof reports a missing process with a non-zero exit and no output, while
+        a read that times out or answers with an adb error says nothing about the
+        process; those are tried again before the exploit is declared absent.
+        """
+        for attempt in range(1, COREPATTERN_PIDOF_ATTEMPTS + 1):
+            detail = ""
+            try:
+                result = self.adb_run(
+                    ["shell", "pidof", COREPATTERN_EXPLOIT_PROCESS], timeout=10
+                )
+            except ProvisionError as exc:
+                detail = str(exc)
+            else:
+                output = result.stdout.strip()
+                if re.fullmatch(r"\d+(?:\s+\d+)*", output):
+                    return True
+                if result.returncode != 0 and not output:
+                    return False
+                detail = f"rc={result.returncode} output={output!r}"
+            if attempt < COREPATTERN_PIDOF_ATTEMPTS:
+                print(
+                    f"COREPATTERN_PIDOF_RETRY attempt={attempt} detail={detail}",
+                    flush=True,
+                )
+            else:
+                print(f"COREPATTERN_PIDOF_FAILED detail={detail}", flush=True)
+        return False
+
     def start_corepattern_exploit(self) -> None:
         command = (
-            "cd /data/local/tmp && nohup sh -c "
-            "'./portal-exploit --stage 5 --payload dfree --seconds 1500 "
+            f"cd {COREPATTERN_EXPLOIT_DIRECTORY} && nohup sh -c "
+            f"'{COREPATTERN_EXPLOIT_REMOTE} --stage 5 --payload dfree "
+            f"--seconds {COREPATTERN_EXPLOIT_SECONDS} "
             f"> {COREPATTERN_ARM_LOG_REMOTE} 2>&1; "
             f"echo DONE >> {COREPATTERN_ARM_LOG_REMOTE}' "
             ">/dev/null 2>&1 &"
         )
-        result: subprocess.CompletedProcess[str] | None = None
         try:
             result = self.adb_run(["shell", command], timeout=30)
         except ProvisionError as exc:
+            # A healthy launch also times out here: the detached exploit keeps
+            # the adb client hanging, so the process list tells the two apart.
+            if not self.corepattern_exploit_running():
+                raise ProvisionError(
+                    "the exploit did not start: the start command timed out "
+                    f"and no {COREPATTERN_EXPLOIT_PROCESS} process is running"
+                ) from exc
             print(f"COREPATTERN_START_DETACHED timeout=30 detail={exc}")
-        if result is not None and result.returncode != 0:
-            print(
-                f"COREPATTERN_START_RC rc={result.returncode} "
-                f"output={result.stdout.strip()}"
-            )
-        print("COREPATTERN_EXPLOIT_STARTED seconds=1500", flush=True)
+        else:
+            if result.returncode != 0:
+                raise ProvisionError(
+                    "the exploit did not start: the start command exited with "
+                    f"rc={result.returncode}: {result.stdout.strip()}"
+                )
+        print(
+            f"COREPATTERN_EXPLOIT_STARTED seconds={COREPATTERN_EXPLOIT_SECONDS}",
+            flush=True,
+        )
 
     @staticmethod
     def corepattern_arm_failure(arm_log: str, armed: bool) -> str:
@@ -5643,6 +5759,11 @@ class PortalProvisioner:
             if (
                 line.startswith("[!] stage 5:")
                 and ("stopping" in line or "the run stops" in line)
+            ):
+                return f"the exploit stopped: {line}"
+            if (
+                line.startswith("[-] stage 5:")
+                and "the helper did not run" in line
             ):
                 return f"the exploit stopped: {line}"
         if not armed and re.search(r"^DONE$", arm_log, re.MULTILINE):
@@ -5679,6 +5800,12 @@ class PortalProvisioner:
                 re.MULTILINE,
             ) is None:
                 return False, "the helper did not report the grant result"
+        if self.permission_grants_restore and re.search(
+            r"^portal-packages: restore ok=1(?: |$)",
+            helper_log,
+            re.MULTILINE,
+        ) is None:
+            return False, "the helper did not report the packages.xml restore"
         if self.permission_grants_dump:
             if dump_bytes is None:
                 return False, "the packages.xml dump was not written"
@@ -5702,12 +5829,12 @@ class PortalProvisioner:
                 re.MULTILINE,
             )
             if refused is not None:
-                print(
-                    "WIRELESS_ADB_BOOT_HOOK_SKIPPED "
+                return (
+                    False,
+                    "the helper refused the ADB boot hook: "
                     f"reason={refused.group(1)}",
-                    flush=True,
                 )
-            elif (
+            if (
                 "WIRELESS_ADB_BOOT_HOOK_SKIPPED" not in helper_log
                 and re.search(
                     r"^portal-adb-boot: hook ok=1 ",
@@ -5824,10 +5951,7 @@ class PortalProvisioner:
             raise ProvisionError(
                 "no corepattern helper action matches the requested actions"
             )
-        if (
-            self.permission_grant_rules
-            or self.permission_grant_remove_host_pastsigs
-        ):
+        if self.permission_grant_remove_host_pastsigs:
             print(
                 "COREPATTERN_GRANT_OPTIONS_UNUSED "
                 "note=portal-packages applies its own grant set",
@@ -5845,8 +5969,12 @@ class PortalProvisioner:
                 "could not read the device boot id before the corepattern "
                 f"run: {boot_id!r}"
             )
-        self.start_corepattern_exploit()
-        success, reason = self.wait_corepattern_helper(attempt, boot_id)
+        try:
+            self.start_corepattern_exploit()
+        except ProvisionError as exc:
+            success, reason = False, str(exc)
+        else:
+            success, reason = self.wait_corepattern_helper(attempt, boot_id)
         print(
             f"COREPATTERN_RESULT attempt={attempt} success={int(success)} "
             f"reason={reason}",
@@ -7706,12 +7834,8 @@ class PortalProvisioner:
                 timeout=5,
                 check=True,
             ).stdout.strip()
-        self.persist_wireless_adb = (
-            not self.adb_framework_only
-            and not self.permission_grants
-            and not self.ota_prep
-            and self.privileged_requested()
-            and persistent_port != "5555"
+        self.persist_wireless_adb = self.persistent_wireless_adb_install_requested(
+            persistent_port
         )
         if self.persist_wireless_adb:
             self.disable_adb_auth_timeout = True
@@ -7724,14 +7848,7 @@ class PortalProvisioner:
                 "The provisioner waits up to 10 minutes for each reconnect.",
                 flush=True,
             )
-        if (
-            self.persist_wireless_adb
-            and self.target
-            and self.target.audio_installer_credentials
-            and not self.wireless_adb_only
-            and not self.adb_framework_only
-            and self.later_bootstrap_action_requested()
-        ):
+        if self.wireless_adb_bootstrap_split_requested():
             phase_logs = self.log_dir / "wireless-adb-bootstrap"
             phase_logs.mkdir(parents=True, exist_ok=True)
             print(
@@ -8504,7 +8621,8 @@ class PortalProvisioner:
                     self.restore_uid1000_package_state_if_unused()
                 if self.permission_grants:
                     if self.uses_corepattern_route():
-                        self.write_state("complete")
+                        # The helper dumps and then restores when both are asked
+                        # for, so report each action that ran.
                         if self.permission_grants_dump:
                             print(
                                 "PERMISSION_GRANTS_DUMPED "
@@ -8512,14 +8630,17 @@ class PortalProvisioner:
                                 f"path={COREPATTERN_PACKAGES_DUMP_REMOTE}",
                                 flush=True,
                             )
-                        elif self.permission_grants_restore:
+                        if self.permission_grants_restore:
                             print(
                                 "PERMISSION_GRANTS_RESTORED "
                                 f"boot_id={post_attempt_boot} next=ready "
                                 "note=packages.xml put back",
                                 flush=True,
                             )
-                        else:
+                        if (
+                            not self.permission_grants_dump
+                            and not self.permission_grants_restore
+                        ):
                             # The corepattern helper replaced packages.xml through
                             # a staged copy before this boot, so nothing is pending.
                             print(
@@ -8528,35 +8649,38 @@ class PortalProvisioner:
                                 "note=packages.xml replaced",
                                 flush=True,
                             )
-                        return
-                    # Step 4.4 ends here: the helper + boot hook + grant config
-                    # + dry-run marker are installed and packages.xml is
-                    # untouched. The first post-hook boot runs the helper's
-                    # no-op dry-run self-test (Step 4.5.1), confirmed manually
-                    # via logcat before the first real edit.
-                    self.write_state("complete")
-                    if self.permission_grants_dump:
-                        print(
-                            "PERMISSION_GRANTS_DUMPED "
-                            f"boot_id={post_attempt_boot} next=dry-run-boot "
-                            "note=packages.xml untouched",
-                            flush=True,
-                        )
-                    elif self.permission_grants_restore:
-                        print(
-                            "PERMISSION_GRANTS_RESTORED "
-                            f"boot_id={post_attempt_boot} next=dry-run-boot "
-                            "note=packages.xml put back",
-                            flush=True,
-                        )
                     else:
-                        print(
-                            "PERMISSION_GRANTS_INSTALLED "
-                            f"boot_id={post_attempt_boot} next=dry-run-boot "
-                            "note=packages.xml untouched",
-                            flush=True,
-                        )
-                    return
+                        # fops.c restores before it dumps, so a run with both
+                        # asked for put the pristine file back.
+                        if self.permission_grants_restore:
+                            print(
+                                "PERMISSION_GRANTS_RESTORED "
+                                f"boot_id={post_attempt_boot} next=ready "
+                                "note=packages.xml put back",
+                                flush=True,
+                            )
+                        elif self.permission_grants_dump:
+                            print(
+                                "PERMISSION_GRANTS_DUMPED "
+                                f"boot_id={post_attempt_boot} next=ready "
+                                "note=packages.xml copied",
+                                flush=True,
+                            )
+                        else:
+                            print(
+                                "PERMISSION_GRANTS_INSTALLED "
+                                f"boot_id={post_attempt_boot} next=ready "
+                                "note=packages.xml replaced",
+                                flush=True,
+                            )
+                    if not self.ota_prep:
+                        if self.grant_run_needs_reboot_verification():
+                            self.verify_across_two_reboots(
+                                first_boot=post_attempt_boot
+                            )
+                        else:
+                            self.write_state("complete")
+                        return
                 if self.ota_prep:
                     # The flips and the update check are done in this boot, and
                     # the update reboots the device on its own when ready.
@@ -9020,19 +9144,11 @@ def parse_args() -> argparse.Namespace:
         "--permission-grants",
         action="store_true",
         help=(
-            "apply the permission-grant action: the GhostLock route installs "
-            "the UID-1000 helper and boot hook and writes the grant config "
-            "without editing packages.xml, while the corepattern route runs "
-            "the portal-packages helper, which edits packages.xml"
-        ),
-    )
-    parser.add_argument(
-        "--permission-grant-rules",
-        metavar="RULES",
-        help=(
-            "newline-separated '<package> <permission>' rules for "
-            "--permission-grants (default: com.portal.permtester "
-            "android.permission.MANAGE_USERS)"
+            "apply the permission-grant action: both routes inject the named "
+            "packages' signing certificates as PERMISSION-capable past "
+            "signatures of the host package in packages.xml; the GhostLock "
+            "route edits the file directly, and the corepattern route runs "
+            "the portal-packages helper"
         ),
     )
     parser.add_argument(
@@ -9041,7 +9157,9 @@ def parse_args() -> argparse.Namespace:
         help=(
             "comma/space-separated packages whose signing certificates are "
             "injected as PERMISSION-capable past signatures of the framework "
-            "package (default: com.portal.permtester). Example: "
+            "package (default: com.portal.permtester on the GhostLock route; "
+            "com.google.android.gms,com.google.android.gsf,com.android.vending "
+            "on the corepattern route). Example: "
             "com.google.android.gms,com.android.vending"
         ),
     )
@@ -9391,7 +9509,6 @@ def main() -> int:
         disable_camera_light=args.disable_camera_light,
         restore_camera_light=args.restore_camera_light,
         permission_grants=args.permission_grants,
-        permission_grant_rules=args.permission_grant_rules,
         permission_grant_packages=args.permission_grant_packages,
         permission_grant_host=args.permission_grant_host,
         permission_grant_cert=args.permission_grant_cert,

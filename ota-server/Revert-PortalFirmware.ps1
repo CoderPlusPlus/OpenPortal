@@ -39,10 +39,26 @@ $script:AdbHintNextRun   = "Then run Revert-PortalFirmware.cmd again; it starts 
 $script:AlwaysOnVpnBefore = ""
 $script:AlwaysOnVpnSet    = $false
 
+# The Private DNS mode this run found, and whether it turned the setting off: the
+# setting is put back at the end, and this is the fallback when the saved settings
+# file cannot be read.
+$script:DnsModeBefore     = $null
+$script:DnsSet            = $false
+
+# The app-verification state this run found, read before the checklist app or the
+# guard APK can turn it off, so the end of the run can put it back when no saved
+# settings hold a state of their own.
+$script:VerifierBefore    = $null
+
 # True once this run owns the saved settings: it has written a new snapshot or
 # kept one an earlier run left behind. The end of the run only puts settings back
 # when it owns them, so a run that fails before that point leaves them alone.
 $script:SessionStateInUse = $false
+
+# True when the snapshot this run owns was written by an earlier run, so the
+# values the end of the run puts back are the ones that run found, not ones this
+# run found.
+$script:SessionStateFromEarlierRun = $false
 
 # The Portal's own update messages that mean the firmware is written and the
 # Portal only has to be restarted.
@@ -241,17 +257,18 @@ function Get-PortalSetting {
 # but never changed, so restoring the mode is all that is needed. The always-on
 # VPN app is recorded too, because the run makes the guard that app for a while.
 function Save-SessionState {
-    param([string]$Mode, [string]$Specifier, [string]$AlwaysOnVpn = "")
+    param([string]$Mode, [string]$Specifier, [string]$AlwaysOnVpn = "", $Verifier = $null)
     $state = [ordered]@{
-        schema            = 2
+        schema            = 3
         created_at        = (Get-Date -Format o)
         mode              = $Mode
         specifier         = $Specifier
         always_on_vpn_app = $AlwaysOnVpn
+        verifier          = $Verifier
         restored          = $false
     }
     New-Item -ItemType Directory -Force -Path (Split-Path $script:SessionStateFile -Parent) | Out-Null
-    $json = ($state | ConvertTo-Json) + [Environment]::NewLine
+    $json = ($state | ConvertTo-Json -Depth 4) + [Environment]::NewLine
     [IO.File]::WriteAllText($script:SessionStateFile, $json, (New-Object System.Text.UTF8Encoding($false)))
     Write-Host "Private DNS setting saved: $script:SessionStateFile"
 }
@@ -265,8 +282,57 @@ function Mark-SessionStateRestored {
     $state = Read-SessionState
     if (-not $state) { return }
     $state.restored = $true
-    $json = ($state | ConvertTo-Json) + [Environment]::NewLine
+    $json = ($state | ConvertTo-Json -Depth 4) + [Environment]::NewLine
     [IO.File]::WriteAllText($script:SessionStateFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+
+# --- Meta's app verifier ------------------------------------------------------
+
+# The app-verification state this run changes to install the guard APK. Meta's
+# verifier rejects every app not signed by Facebook, so the install needs it off.
+function Get-AppVerifierState {
+    $state = [ordered]@{
+        package_verifier_enable      = (Get-PortalSetting -Namespace "global" -Name "package_verifier_enable")
+        verifier_verify_adb_installs = (Get-PortalSetting -Namespace "global" -Name "verifier_verify_adb_installs")
+    }
+    $package = Get-AppVerifierPackageState
+    $state.app_verifier_present  = $package.Present
+    $state.app_verifier_disabled = $package.Disabled
+    return $state
+}
+
+# Puts the state Get-AppVerifierState read back. A setting that was not set is
+# deleted again rather than written, so the Portal is left as this run found it.
+function Restore-AppVerifier {
+    param($State)
+    $failures = @()
+    foreach ($entry in @(
+        @{ Name = "package_verifier_enable";      Value = "$($State.package_verifier_enable)" },
+        @{ Name = "verifier_verify_adb_installs"; Value = "$($State.verifier_verify_adb_installs)" }
+    )) {
+        if (-not $entry.Value -or $entry.Value -eq "null") {
+            $r = Invoke-AdbQuiet shell "settings delete global $($entry.Name)"
+        } else {
+            $r = Invoke-AdbQuiet shell "settings put global $($entry.Name) $($entry.Value)"
+        }
+        if ($r.Code -ne 0) {
+            $failures += "$($entry.Name): $($r.Output)"
+        }
+    }
+    if ($State.app_verifier_present) {
+        if ($State.app_verifier_disabled) {
+            $r = Invoke-AdbQuiet shell "pm disable-user --user 0 com.facebook.appverifier"
+        } else {
+            $r = Invoke-AdbQuiet shell "pm enable --user 0 com.facebook.appverifier"
+        }
+        if ($r.Code -ne 0) {
+            $failures += "com.facebook.appverifier: $($r.Output)"
+        }
+    }
+    if ($failures.Count -gt 0) {
+        throw ($failures -join "; ")
+    }
 }
 
 
@@ -498,6 +564,15 @@ function Watch-OtaProgress {
     $sawManifest = $false
     $sawDownload = $false
     $lastPercent = -1
+    # The byte the request being answered starts at, how much of the file has
+    # arrived, and whether that request runs to the end of the file. A request
+    # moves the count when it starts at or behind what has arrived, or when it
+    # runs to the end: a resumed download asks for the rest of the file from where
+    # the client's part file ends. A closed range that starts past the count is a
+    # look at those bytes, not the download.
+    $rangeStart = [long]0
+    $rangeToEnd = $false
+    $covered = [long]0
     $installShown = $false
     $lastInstallText = ""
     $lastStatus = Get-Date
@@ -515,9 +590,29 @@ function Watch-OtaProgress {
                     Write-Host "  The Portal started downloading the firmware."
                     $sawDownload = $true
                 }
+                $rangeStart = [long]0
+                $rangeToEnd = $false
+                $rangeNumber = [long]0
+                if (($line -match 'range=bytes=(\d+)-(\d*)$') -and [long]::TryParse($Matches[1], [ref]$rangeNumber)) {
+                    $rangeStart = $rangeNumber
+                    $rangeToEnd = -not $Matches[2]
+                } elseif (($line -match 'range=bytes=-(\d+)') -and [long]::TryParse($Matches[1], [ref]$rangeNumber)) {
+                    $rangeStart = $FirmwareBytes - $rangeNumber
+                    if ($rangeStart -lt 0) { $rangeStart = [long]0 }
+                }
+            } elseif ($line -match 'sending the whole file') {
+                # A range the server will not honour is answered with the whole
+                # file, so this request starts at the beginning whatever it asked.
+                $rangeStart = [long]0
+                $rangeToEnd = $false
+            } elseif ($line -match 'zip send aborted') {
+                $rangeStart = [long]0
+                $rangeToEnd = $false
             } elseif ($line -match 'SENT old-ota\.zip (\d+)/') {
-                if ($FirmwareBytes -gt 0) {
-                    $percent = [int](100 * [long]$Matches[1] / $FirmwareBytes)
+                if ($FirmwareBytes -gt 0 -and ($rangeStart -le $covered -or $rangeToEnd)) {
+                    $offset = [long]$Matches[1]
+                    if ($offset -gt $covered) { $covered = $offset }
+                    $percent = [int](100 * $covered / $FirmwareBytes)
                     if ($percent -gt $lastPercent) {
                         Write-Host ("  Firmware download: {0}%" -f $percent)
                         $lastPercent = $percent
@@ -525,15 +620,21 @@ function Watch-OtaProgress {
                     }
                 }
             } elseif ($line -match 'SERVED old-ota\.zip (\d+)-(\d+) \((\d+) bytes\)') {
-                if ($FirmwareBytes -gt 0) {
-                    # The end offset is the last byte sent, so the count is one more.
-                    $percent = [int](100 * ([long]$Matches[2] + 1) / $FirmwareBytes)
+                if ($FirmwareBytes -gt 0 -and ([long]$Matches[1] -le $covered -or $rangeToEnd)) {
+                    $end = [long]$Matches[2]
+                    if (($end + 1) -gt $covered) { $covered = $end + 1 }
+                    $percent = [int](100 * $covered / $FirmwareBytes)
                     if ($percent -gt $lastPercent) {
                         Write-Host ("  Firmware download: {0}%" -f $percent)
                         $lastPercent = $percent
                         Set-OtaScreenProgress -Text "Firmware download: $percent%"
                     }
                 }
+                $rangeStart = [long]0
+                $rangeToEnd = $false
+            } elseif ($line -match 'SERVED old-ota\.zip') {
+                $rangeStart = [long]0
+                $rangeToEnd = $false
             } elseif ($line -match '(?i)error|fail|rejected') {
                 Write-Host "  server: $line" -ForegroundColor Red
             }
@@ -701,16 +802,28 @@ function Invoke-Cleanup {
 
     $saved = Read-SessionState
     $settingsPutBack = $true
-    if ($saved -and $script:SessionStateInUse) {
+
+    $dnsRestore = $null
+    $dnsFoundThisRun = $true
+    if ($saved -and $script:SessionStateInUse -and $saved.PSObject.Properties["mode"]) {
         $dnsRestore = "$($saved.mode)"
         if ($dnsRestore -eq "null") { $dnsRestore = "" }
+        $dnsFoundThisRun = -not $script:SessionStateFromEarlierRun
+    } elseif ($script:DnsSet) {
+        # The saved settings file is gone or unreadable, so the mode this run read
+        # before it turned the setting off goes back instead.
+        $dnsRestore = $script:DnsModeBefore
+        if ($dnsRestore -eq "null") { $dnsRestore = "" }
+    }
+    if ($null -ne $dnsRestore) {
         $dnsWas = if ($dnsRestore) { "'$dnsRestore'" } else { "not set" }
         try {
             if ($dnsRestore) {
                 Write-Notice "Putting the Portal's Private DNS setting back to '$dnsRestore'."
                 $r = Invoke-AdbQuiet shell "settings put global private_dns_mode $dnsRestore"
             } else {
-                Write-Notice "Removing the Portal's Private DNS setting (this run found it not set)."
+                $dnsFoundBy = if ($dnsFoundThisRun) { "this run" } else { "an earlier run" }
+                Write-Notice "Removing the Portal's Private DNS setting ($dnsFoundBy found it not set)."
                 $r = Invoke-AdbQuiet shell "settings delete global private_dns_mode"
             }
             if ($r.Code -ne 0) {
@@ -718,8 +831,10 @@ function Invoke-Cleanup {
             }
             if ($dnsRestore) {
                 Write-Ok "Private DNS is back to '$dnsRestore'."
-            } else {
+            } elseif ($dnsFoundThisRun) {
                 Write-Ok "The Portal's Private DNS setting is back the way this run found it."
+            } else {
+                Write-Ok "The Portal's Private DNS setting is back the way an earlier run found it."
             }
         } catch {
             $settingsPutBack = $false
@@ -730,9 +845,11 @@ function Invoke-Cleanup {
     }
 
     $vpnRestore = $null
+    $vpnFoundThisRun = $true
     if ($saved -and $script:SessionStateInUse -and $saved.PSObject.Properties["always_on_vpn_app"]) {
         $vpnRestore = "$($saved.always_on_vpn_app)"
         if ($vpnRestore -eq "null") { $vpnRestore = "" }
+        $vpnFoundThisRun = -not $script:SessionStateFromEarlierRun
     } elseif ($script:AlwaysOnVpnSet) {
         $vpnRestore = $script:AlwaysOnVpnBefore
     }
@@ -748,11 +865,53 @@ function Invoke-Cleanup {
             if ($r.Code -ne 0) {
                 throw $r.Output
             }
-            Write-Ok "The Portal's always-on VPN setting is back the way this run found it."
+            if ($vpnFoundThisRun) {
+                Write-Ok "The Portal's always-on VPN setting is back the way this run found it."
+            } else {
+                Write-Ok "The Portal's always-on VPN setting is back the way an earlier run found it."
+            }
         } catch {
             $settingsPutBack = $false
             Write-Bad ("Could not put the Portal's always-on VPN setting back. Set it by hand on the Portal " +
                        "under Settings -> Network -> VPN.")
+        }
+        $didSomething = $true
+    }
+
+    $verifierRestore = $null
+    $verifierFoundThisRun = $true
+    if ($saved -and $script:SessionStateInUse) {
+        if ($saved.PSObject.Properties["verifier"]) {
+            $verifierRestore = $saved.verifier
+            $verifierFoundThisRun = -not $script:SessionStateFromEarlierRun
+        }
+        if (-not $verifierRestore) {
+            # A snapshot written before the verifier state was recorded holds nothing
+            # of the user's to put back, so the state this run read at the start goes
+            # back instead.
+            Write-Bad ("The settings an earlier run saved do not include the app verification state, " +
+                       "so the Portal's own setting from before that run cannot be put back. The " +
+                       "state this run found is put back instead. On a Portal that OpenPortal set " +
+                       "up, app verification is off on purpose.")
+            $verifierRestore = $script:VerifierBefore
+            $verifierFoundThisRun = $true
+        }
+    } elseif ($script:VerifierBefore) {
+        $verifierRestore = $script:VerifierBefore
+    }
+    if ($verifierRestore) {
+        try {
+            Write-Notice "Putting the Portal's app verification settings back."
+            Restore-AppVerifier -State $verifierRestore
+            if ($verifierFoundThisRun) {
+                Write-Ok "The Portal's app verification settings are back the way this run found them."
+            } else {
+                Write-Ok "The Portal's app verification settings are back the way an earlier run found them."
+            }
+        } catch {
+            $settingsPutBack = $false
+            Write-Bad ("Could not put the Portal's app verification settings back: $($_.Exception.Message) " +
+                       "Run this script again to try again.")
         }
         $didSomething = $true
     }
@@ -889,6 +1048,11 @@ try {
     # step that found the Portal, and the screen cannot be installed before that.
     $foundStep = @($script:SetupScreenSteps | Where-Object { $_.Phase -eq 1 })[0]
     $foundStep.State = "done"
+    # The app-verification state this run found. It is read before the screen goes
+    # up because installing the checklist app turns verification off on a Portal
+    # that still has it on; a read after that would save this run's own change.
+    $verifier = Get-AppVerifierState
+    $script:VerifierBefore = $verifier
     Start-SetupScreen
     Start-SetupScreenHeartbeat
 
@@ -956,26 +1120,34 @@ try {
         throw ("Missing the DNS guard app: $guardApk  (build it with the dns-guard Makefile on a Linux " +
                "build host, or restore it from the release bundle.)")
     }
-    Disable-AppVerifier
-    Install-Apk $guardApk $script:GuardPackage
 
     $dnsMode = Get-PortalSetting -Namespace "global" -Name "private_dns_mode"
     $dnsSpecifier = Get-PortalSetting -Namespace "global" -Name "private_dns_specifier"
     $vpnApp = Get-PortalSetting -Namespace "secure" -Name "always_on_vpn_app"
     if ($vpnApp -eq "null") { $vpnApp = "" }
+    # The guard APK is not signed by Facebook, so the install below turns app
+    # verification off. The state saved is the one read at the start of the run,
+    # before the checklist app could change it.
     # A snapshot that was saved but not put back is never overwritten: after a
     # hard stop the settings on the Portal are this script's own, not the user's.
     $saved = Read-SessionState
     if (-not $saved -or $saved.restored) {
-        Save-SessionState -Mode $dnsMode -Specifier $dnsSpecifier -AlwaysOnVpn $vpnApp
+        Save-SessionState -Mode $dnsMode -Specifier $dnsSpecifier -AlwaysOnVpn $vpnApp -Verifier $verifier
     } else {
         Write-Notice "Keeping the settings an earlier run saved (it was stopped before it put them back)."
+        $script:SessionStateFromEarlierRun = $true
     }
     $script:SessionStateInUse = $true
     $script:AlwaysOnVpnBefore = $vpnApp
+
+    Disable-AppVerifier
+    Install-Apk $guardApk $script:GuardPackage
+
     if ($dnsMode -ne "off") {
         $dnsModeWas = if (-not $dnsMode -or $dnsMode -eq "null") { "not set" } else { "'$dnsMode'" }
         Write-Host "Turning Private DNS off (it was $dnsModeWas) so the Portal asks the guard."
+        $script:DnsModeBefore = $dnsMode
+        $script:DnsSet = $true
         Invoke-Adb shell settings put global private_dns_mode off | Out-Null
     }
 
@@ -1069,6 +1241,12 @@ try {
                 -Invalid "Invalid key, please type [Y] to restart it now or [N] to restart it yourself later.") {
             Write-Notice "Restarting the Portal."
             $outcome = Restart-Portal
+            if ($outcome -eq "back") {
+                throw ("The Portal answered again without restarting, so the $script:FirmwareWord firmware is " +
+                       "not installed yet. Restart the Portal by hand (hold the power button, or unplug it and " +
+                       "plug it back in); the install finishes on that restart. You do not need to run this " +
+                       "script again.")
+            }
             if ($outcome -ne "restarted") {
                 Write-AdbRecoveryHint -NextRun $script:AdbHintNextRun
                 throw "The Portal did not come back after the restart."

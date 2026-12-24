@@ -447,6 +447,33 @@ function Install-Apk {
     }
 }
 
+# Whether Meta's app verifier package (com.facebook.appverifier) is on the Portal
+# and whether it is already disabled. A failed read is an error, not an answer:
+# one taken as "not there" would leave the verifier running and say nothing about
+# it, and one taken as "not disabled" could be recorded as the state a later run
+# puts back.
+function Get-AppVerifierPackageState {
+    $listed = Invoke-AdbQuiet shell "pm list packages -u com.facebook.appverifier"
+    if ($listed.Code -ne 0) {
+        throw "Could not read whether Meta's app verifier package is there (adb said: $($listed.Output))."
+    }
+    $present = $false
+    foreach ($line in ("$($listed.Output)" -split "`r?`n")) {
+        if ($line.Trim() -eq "package:com.facebook.appverifier") { $present = $true }
+    }
+    $disabled = $false
+    if ($present) {
+        $disabledList = Invoke-AdbQuiet shell "pm list packages -d -u"
+        if ($disabledList.Code -ne 0) {
+            throw "Could not read whether Meta's app verifier package is disabled (adb said: $($disabledList.Output))."
+        }
+        foreach ($line in ("$($disabledList.Output)" -split "`r?`n")) {
+            if ($line.Trim() -eq "package:com.facebook.appverifier") { $disabled = $true }
+        }
+    }
+    return [pscustomobject]@{ Present = $present; Disabled = $disabled }
+}
+
 # Meta's FacebookAppVerifier rejects every app not signed by Facebook. Disable it
 # so installs go through: the framework verifier setting, adb-install
 # verification, and Meta's own verifier package (com.facebook.appverifier), which
@@ -462,8 +489,11 @@ function Disable-AppVerifier {
         Write-Host "disabling adb-install verification (was $adbcur)"
         Invoke-Adb shell settings put global verifier_verify_adb_installs 0 | Out-Null
     }
-    $disabled = (Invoke-AdbQuiet shell "pm list packages -d -u | grep com.facebook.appverifier").Output
-    if ($disabled -notmatch 'com\.facebook\.appverifier') {
+    # A Portal without the verifier package is left alone: only a package that is
+    # really there is disabled, so adb is never asked to disable something absent.
+    $package = Get-AppVerifierPackageState
+    if (-not $package.Present) { return }
+    if (-not $package.Disabled) {
         Write-Host "disabling Meta's app verifier (com.facebook.appverifier)"
         Invoke-Adb shell pm disable-user --user 0 com.facebook.appverifier | Out-Null
     }
@@ -986,8 +1016,10 @@ function Install-SetupScreen {
     }
     $r = Invoke-AdbQuiet install -r $script:SetupScreenApk
     if (($r.Code -ne 0 -or $r.Output -notmatch 'Success') -and $r.Output -match '(?i)verification') {
-        # A Portal Meta's verifier still guards refuses apps Meta did not sign;
-        # phases 2 and 4 turn that check off anyway.
+        # A Portal Meta's verifier still guards refuses apps Meta did not sign, so
+        # the retry needs that check off. A run that selects no later phase which
+        # turns it off is left with it off (a launcher run on phase 1, say). A
+        # caller that puts the state back has to read it first.
         Write-Notice "The Portal's app verifier refused the setup screen; turning it off and retrying."
         Disable-AppVerifier
         $r = Invoke-AdbQuiet install -r $script:SetupScreenApk
