@@ -3,7 +3,8 @@ include ../android-env.mk
 BUILD := build
 SRC := src/dev/portal/setupscreen/SetupActivity.java \
 	src/dev/portal/setupscreen/BootReceiver.java \
-	src/dev/portal/setupscreen/BeatReceiver.java
+	src/dev/portal/setupscreen/SetupApp.java \
+	src/dev/portal/setupscreen/BeatReader.java
 CLASSES := $(BUILD)/classes
 CLASSES_JAR := $(BUILD)/setup-screen-classes.jar
 DEX := $(BUILD)/classes.dex
@@ -28,6 +29,7 @@ $(UNSIGNED): AndroidManifest.xml $(DEX)
 		portal-setup-screen-unsigned.apk classes.dex
 
 $(DEX): $(SRC)
+	rm -rf $(CLASSES)
 	mkdir -p $(BUILD) $(CLASSES)
 	javac -source 8 -target 8 -cp $(ANDROID_JAR) -d $(CLASSES) $(SRC)
 	cd $(CLASSES) && jar cf ../setup-screen-classes.jar .

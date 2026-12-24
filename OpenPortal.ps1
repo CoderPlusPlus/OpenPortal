@@ -28,7 +28,11 @@
          rename/re-sign workaround. Uses the exploit to put presence's OWN cert
          first in its past-signature list, then Messenger's cert, so presence
          keeps its identity (other Facebook apps still trust it) while Android's
-         duplicate-permission check accepts Messenger.
+         duplicate-permission check accepts Messenger. Android refuses to replace
+         the older patched Messenger, signed with the patch tool's own key, so
+         the run asks before removing that copy and installs the genuine one once
+         it is gone. Declining the install skips only the install; declining the
+         removal leaves the copy as it is. The patch is applied either way.
       6  Block Meta's OTA updates on the Portal itself with the DNS guard
          (dev.portal.dnsguard): it runs as a VPN that answers the update names
          with NXDOMAIN, and it is kept running by the always-on VPN setting.
@@ -664,6 +668,17 @@ function Expand-MessengerXapk([string]$Xapk) {
     return [pscustomobject]@{ Base = $base; Parts = $parts }
 }
 
+# The signature hashCode of the Messenger installed on the Portal: "" when it is not
+# installed, the hashCode when it is, or $null when the package is installed but its
+# signature could not be read. The old patch tool re-signed Messenger with a key of its
+# own, so a Portal can still hold a copy whose hashCode is not the Messenger cert's.
+function Get-InstalledMessengerHash {
+    if (-not (Test-PackageInstalled "com.facebook.orca")) { return "" }
+    $d = (Invoke-AdbQuiet shell dumpsys package com.facebook.orca).Output
+    if ($d -match 'signatures:\[([0-9a-fA-F]+)') { return $Matches[1] }
+    return $null
+}
+
 # ---------------------------------------------------------------------------
 # Phase 5 - install the genuine Messenger with no rename/re-sign workaround
 # ---------------------------------------------------------------------------
@@ -755,7 +770,21 @@ function Invoke-Phase5 {
         -Prompt "Type [Y] to install Facebook Messenger on the Portal now or [N] to skip this step." `
         -Invalid "Invalid key, please type [Y] to install Facebook Messenger on the Portal now or [N] to skip this step."
     if (-not $doInstall) {
-        Write-Ok "Skipping the Messenger install.  The patch is applied, so you can install Messenger from the Play Store any time."
+        # A Play Store install faces the same signature check, so what the Portal
+        # already holds decides whether the Play Store can replace Messenger; a
+        # signature that could not be read is reported as unknown, not guessed at.
+        $installedHash = Get-InstalledMessengerHash
+        if ($null -eq $installedHash) {
+            Write-Notice "The signature of the Messenger already on the Portal could not be read, so this script cannot tell whether the Play Store can replace it."
+            Write-Notice "If the Portal holds the older patched copy, the Play Store cannot install the genuine Messenger over it; run this script again and answer [Y], or remove it on the Portal."
+            Write-Ok "Skipping the Messenger install.  The patch is applied either way."
+        } elseif ($installedHash -and $installedHash -ne $knownHash) {
+            Write-Notice "The Messenger on the Portal is not the genuine Facebook-signed copy; the Play Store cannot install the genuine Messenger over it, because their signing keys are different."
+            Write-Notice "To install the genuine Messenger, remove the old copy first: run this script again and answer [Y], or remove it on the Portal."
+            Write-Ok "Skipping the Messenger install.  The patch is applied either way."
+        } else {
+            Write-Ok "Skipping the Messenger install.  The patch is applied, so you can install Messenger from the Play Store any time."
+        }
         Set-SetupScreenStep -Phase 5 -Key "install" -State "skipped"
         return
     }
@@ -785,6 +814,37 @@ function Invoke-Phase5 {
     } else {
         Write-Host "install -r $(Split-Path $apk -Leaf)"
         $r = Invoke-AdbQuiet install -r $apk
+    }
+    # Android will not replace a Messenger signed with a different key, and the failure
+    # says only that the signatures differ. The installed copy's signature is read first,
+    # so only a copy that is not Facebook-signed is offered for removal; a genuine copy
+    # is left alone, and the unfamiliar APK is reported instead.
+    if ($r.Code -ne 0 -or $r.Output -notmatch 'Success') {
+        if ($r.Output -notmatch 'signatures do not match') { throw "Messenger install failed:`n$($r.Output)" }
+        $installedHash = Get-InstalledMessengerHash
+        if (-not $installedHash) {
+            throw "Messenger install failed: this script could not identify the Messenger already on the Portal (it is not listed as installed, or its signature could not be read), so it will not remove anything.`n$($r.Output)"
+        }
+        if ($installedHash -eq $knownHash) {
+            throw "Messenger install failed: the Messenger already on the Portal is the genuine Facebook-signed copy, so this script will not remove it. The APK to install is signed with a different certificate ($clientHash).`n$($r.Output)"
+        }
+        Write-Notice "Android refused the install because the Messenger already on the Portal is signed with a different key."
+        $removeOld = Read-YesNo `
+            -Prompt "Type [Y] to remove the installed Messenger and install the genuine one, or [N] to leave it as it is.  Removing it signs you out of Messenger and clears its settings, and the genuine Messenger cannot go in while it is there." `
+            -Invalid "Invalid key, please type [Y] to remove the installed Messenger and install the genuine one, or [N] to leave it as it is."
+        if (-not $removeOld) {
+            Write-Notice "The Messenger on the Portal is left as it is, with the patch applied."
+            Write-Notice "The Play Store cannot install the genuine Messenger over it, because their signing keys are different."
+            Set-SetupScreenStep -Phase 5 -Key "install" -State "skipped"
+            return
+        }
+        Write-Notice "Removing the old copy, then installing the genuine Messenger."
+        Invoke-Adb uninstall com.facebook.orca | Write-Host
+        if ($parts.Count -gt 1) {
+            $r = Invoke-AdbQuiet install-multiple @parts
+        } else {
+            $r = Invoke-AdbQuiet install $apk
+        }
     }
     if ($r.Code -ne 0 -or $r.Output -notmatch 'Success') { throw "Messenger install failed:`n$($r.Output)" }
     if (-not (Test-PackageInstalled "com.facebook.orca")) { throw "com.facebook.orca is not present after install" }
