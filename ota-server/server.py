@@ -4,7 +4,11 @@
 The Portal's otad daemon asks portalupdates.facebook.com for an update manifest.
 This server answers that one name with a manifest for the old firmware and hands
 out the firmware zip, so the device rolls back through its own update path.
-Everything else, graph.facebook.com included, goes to the real host.
+A connection to graph.facebook.com is passed through to the real host when the
+client offers h2. Without it the connection is taken over here so the OTA paths
+can be answered, and every other request is forwarded to the real host; only a
+client that refuses the self-signed certificate this server presents never gets
+that far.
 """
 
 from __future__ import annotations
@@ -248,6 +252,37 @@ def parse_client_hello(data):
     return out
 
 
+def address_is_local(address):
+    """True when this machine owns the address, which a bind attempt answers directly."""
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    probe = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        probe.bind((address, 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def self_address_for(host, port=443):
+    """The address host resolves to that this machine owns, or None.
+
+    The passthrough and the proxy open their outbound connections by name, so a
+    name that resolves back to this machine would connect the server to itself
+    and relay the same handshake on without end.
+    """
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    for info in infos:
+        address = info[4][0]
+        if address_is_local(address):
+            return address
+    return None
+
+
 def pump(src, dst):
     try:
         while True:
@@ -358,28 +393,35 @@ def serve_zip(tls, method, headers):
     extra = ""
     rng = headers.get("range")
     if rng and rng.startswith("bytes="):
-        try:
-            spec = rng[6:].split(",")[0].strip()
-            first, _, last = spec.partition("-")
-            if first:
-                start = int(first)
-                if last:
-                    end = int(last)
-            elif last:
-                start = max(0, size - int(last))
-            else:
-                raise ValueError(spec)
-        except ValueError:
-            start = size
-        if start >= size or start > end:
-            tls.sendall(("HTTP/1.1 416 Range Not Satisfiable\r\n"
-                         "Content-Range: bytes */%d\r\n"
-                         "Content-Length: 0\r\nConnection: close\r\n\r\n" % size).encode())
-            log("REJECTED old-ota.zip range %s" % rng)
-            return
-        end = min(end, size - 1)
-        status = "206 Partial Content"
-        extra = "Content-Range: bytes %d-%d/%d\r\n" % (start, end, size)
+        specs = [spec.strip() for spec in rng[6:].split(",") if spec.strip()]
+        if len(specs) > 1:
+            # Several ranges at once: this server answers one range, so it sends the
+            # whole file rather than only the first range's bytes, which would not be
+            # a response to the ranges that were asked for.
+            log("old-ota.zip: %d ranges asked for, sending the whole file" % len(specs))
+        else:
+            spec = specs[0] if specs else ""
+            try:
+                first, _, last = spec.partition("-")
+                if first:
+                    start = int(first)
+                    if last:
+                        end = int(last)
+                elif last:
+                    start = max(0, size - int(last))
+                else:
+                    raise ValueError(spec)
+            except ValueError:
+                start = size
+            if start >= size or start > end:
+                tls.sendall(("HTTP/1.1 416 Range Not Satisfiable\r\n"
+                             "Content-Range: bytes */%d\r\n"
+                             "Content-Length: 0\r\nConnection: close\r\n\r\n" % size).encode())
+                log("REJECTED old-ota.zip range %s" % rng)
+                return
+            end = min(end, size - 1)
+            status = "206 Partial Content"
+            extra = "Content-Range: bytes %d-%d/%d\r\n" % (start, end, size)
     length = end - start + 1
     tls.sendall((
         "HTTP/1.1 %s\r\n%sContent-Type: application/octet-stream\r\n"
@@ -412,9 +454,22 @@ def serve_zip(tls, method, headers):
     log("SERVED old-ota.zip %d-%d (%d bytes)" % (start, end, length))
 
 
-def proxy(tls, method, path, headers, body):
+def send_bad_gateway(tls):
     try:
-        conn = http.client.HTTPSConnection(UPSTREAM_HOST, 443, timeout=30,
+        tls.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    except Exception:
+        pass
+
+
+def proxy(tls, host, method, path, headers, body):
+    loop = self_address_for(host)
+    if loop:
+        log("proxy refused %s %s %s: it resolves to this PC (%s), so the request would come straight back"
+            % (method, path, host, loop))
+        send_bad_gateway(tls)
+        return
+    try:
+        conn = http.client.HTTPSConnection(host, 443, timeout=30,
                                            context=ssl._create_unverified_context())
         fwd = {k: v for k, v in headers.items()
                if k.lower() not in ("host", "connection", "content-length", "transfer-encoding")}
@@ -436,13 +491,10 @@ def proxy(tls, method, path, headers, body):
         head.append("Connection: close")
         tls.sendall(("\r\n".join(head) + "\r\n\r\n").encode("latin-1") + data)
         conn.close()
-        log("proxied %s %s -> %d (%d bytes)" % (method, path, resp.status, len(data)))
+        log("proxied %s %s -> %s %d (%d bytes)" % (method, path, host, resp.status, len(data)))
     except Exception as exc:
-        log("proxy error %s %s: %r" % (method, path, exc))
-        try:
-            tls.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        except Exception:
-            pass
+        log("proxy error %s %s %s: %r" % (method, path, host, exc))
+        send_bad_gateway(tls)
 
 
 def handle_mitm(raw, addr, info):
@@ -471,7 +523,7 @@ def handle_mitm(raw, addr, info):
             elif path.startswith(OTA_PATHS):
                 serve_json(tls, method)
             else:
-                proxy(tls, method, path, headers, body)
+                proxy(tls, info.get("sni") or UPSTREAM_HOST, method, path, headers, body)
             break
     except Exception as exc:
         log("MITM error %s:%d: %r" % (addr[0], addr[1], exc))
@@ -518,6 +570,15 @@ def handle(raw, addr):
         threading.Thread(target=handle_mitm, args=(raw, addr, info), daemon=True).start()
         return
 
+    loop = self_address_for(UPSTREAM_HOST)
+    if loop:
+        log("passthrough refused %s:%d: %s resolves to this PC (%s), which would connect the server to itself"
+            % (addr[0], addr[1], UPSTREAM_HOST, loop))
+        try:
+            raw.close()
+        except Exception:
+            pass
+        return
     try:
         upstream = socket.create_connection(UPSTREAM, timeout=15)
     except Exception as exc:

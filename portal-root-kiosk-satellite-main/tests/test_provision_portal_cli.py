@@ -23,6 +23,7 @@ from provision_portal import (  # noqa: E402
     ADB_ENABLED_SETTING,
     ADB_FRAMEWORK_BOOT_INSTALLED_REMOTE,
     COREPATTERN_ARMED_MARKER,
+    COREPATTERN_PIDOF_ATTEMPTS,
     KIOSK_RELEASE_DOWNLOAD_PREFIX,
     REMOTE_WIPE_COMPONENTS,
     SCREEN_COUNTDOWN_SECONDS,
@@ -3347,6 +3348,274 @@ class CorepatternRouteCliTest(unittest.TestCase):
         wait.assert_called_once_with(1, boot_id)
         self.assertIn(["reboot"], seen)
 
+    def test_corepattern_start_accepts_a_timeout_when_the_exploit_runs(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary)
+            )
+            output = io.StringIO()
+            seen: list[list[str]] = []
+
+            def adb_run(arguments, timeout=None, check=False):
+                seen.append(list(arguments))
+                if arguments[1] == "pidof":
+                    return subprocess.CompletedProcess(arguments, 0, "4242\n")
+                raise ProvisionError("command timed out: adb shell ...")
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.start_corepattern_exploit()
+
+        self.assertIn(["shell", "pidof", "portal-exploit"], seen)
+        self.assertIn("COREPATTERN_START_DETACHED", output.getvalue())
+        self.assertIn(
+            "COREPATTERN_EXPLOIT_STARTED seconds=1500", output.getvalue()
+        )
+
+    def test_corepattern_start_refuses_a_timeout_with_no_exploit_running(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary)
+            )
+            output = io.StringIO()
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments[1] == "pidof":
+                    return subprocess.CompletedProcess(
+                        arguments, 1, "error: cannot connect to daemon\n"
+                    )
+                raise ProvisionError("command timed out: adb shell ...")
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                with self.assertRaises(ProvisionError) as raised:
+                    provisioner.start_corepattern_exploit()
+
+        self.assertIn("did not start", str(raised.exception))
+        self.assertIn("timed out", str(raised.exception))
+        self.assertNotIn("COREPATTERN_EXPLOIT_STARTED", output.getvalue())
+
+    def test_corepattern_start_refuses_an_adb_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary)
+            )
+            output = io.StringIO()
+
+            def adb_run(arguments, timeout=None, check=False):
+                return subprocess.CompletedProcess(
+                    arguments, 1, "error: cannot connect to daemon\n"
+                )
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                with self.assertRaises(ProvisionError) as raised:
+                    provisioner.start_corepattern_exploit()
+
+        self.assertIn("did not start", str(raised.exception))
+        self.assertIn("rc=1", str(raised.exception))
+        self.assertNotIn("COREPATTERN_EXPLOIT_STARTED", output.getvalue())
+
+    def test_corepattern_pidof_read_is_retried_after_a_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary)
+            )
+            output = io.StringIO()
+            pidof_calls = 0
+
+            def adb_run(arguments, timeout=None, check=False):
+                nonlocal pidof_calls
+                if arguments[1] == "pidof":
+                    pidof_calls += 1
+                    if pidof_calls == 1:
+                        raise ProvisionError("command timed out: adb shell ...")
+                    return subprocess.CompletedProcess(arguments, 0, "4242\n")
+                raise ProvisionError("command timed out: adb shell ...")
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.start_corepattern_exploit()
+
+        self.assertEqual(pidof_calls, 2)
+        self.assertIn("COREPATTERN_PIDOF_RETRY attempt=1", output.getvalue())
+        self.assertIn("COREPATTERN_START_DETACHED", output.getvalue())
+        self.assertIn("COREPATTERN_EXPLOIT_STARTED", output.getvalue())
+
+    def test_corepattern_pidof_read_is_retried_after_an_adb_error(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary)
+            )
+            output = io.StringIO()
+            pidof_calls = 0
+
+            def adb_run(arguments, timeout=None, check=False):
+                nonlocal pidof_calls
+                if arguments[1] == "pidof":
+                    pidof_calls += 1
+                    if pidof_calls == 1:
+                        return subprocess.CompletedProcess(
+                            arguments, 1, "error: cannot connect to daemon\n"
+                        )
+                    return subprocess.CompletedProcess(arguments, 0, "4242\n")
+                raise ProvisionError("command timed out: adb shell ...")
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.start_corepattern_exploit()
+
+        self.assertEqual(pidof_calls, 2)
+        self.assertIn("COREPATTERN_PIDOF_RETRY attempt=1", output.getvalue())
+        self.assertIn("COREPATTERN_EXPLOIT_STARTED", output.getvalue())
+
+    def test_corepattern_pidof_read_gives_up_after_the_bounded_attempts(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary)
+            )
+            output = io.StringIO()
+            pidof_calls = 0
+
+            def adb_run(arguments, timeout=None, check=False):
+                nonlocal pidof_calls
+                if arguments[1] == "pidof":
+                    pidof_calls += 1
+                raise ProvisionError("command timed out: adb shell ...")
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                with self.assertRaises(ProvisionError) as raised:
+                    provisioner.start_corepattern_exploit()
+
+        self.assertEqual(pidof_calls, COREPATTERN_PIDOF_ATTEMPTS)
+        self.assertIn("COREPATTERN_PIDOF_FAILED", output.getvalue())
+        self.assertIn("did not start", str(raised.exception))
+        self.assertNotIn("COREPATTERN_EXPLOIT_STARTED", output.getvalue())
+
+    def test_corepattern_pidof_empty_answer_ends_the_check(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary)
+            )
+            output = io.StringIO()
+            pidof_calls = 0
+
+            def adb_run(arguments, timeout=None, check=False):
+                nonlocal pidof_calls
+                if arguments[1] == "pidof":
+                    pidof_calls += 1
+                    return subprocess.CompletedProcess(arguments, 1, "")
+                raise ProvisionError("command timed out: adb shell ...")
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                with self.assertRaises(ProvisionError) as raised:
+                    provisioner.start_corepattern_exploit()
+
+        self.assertEqual(pidof_calls, 1)
+        self.assertNotIn("COREPATTERN_PIDOF_RETRY", output.getvalue())
+        self.assertIn("did not start", str(raised.exception))
+
+    def test_corepattern_start_builds_the_command_from_the_constants(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary)
+            )
+            output = io.StringIO()
+            seen: list[list[str]] = []
+            remote = "/data/local/tmp/portal-exploit-probe"
+            seconds = 77
+
+            def adb_run(arguments, timeout=None, check=False):
+                seen.append(list(arguments))
+                if arguments[1] == "pidof":
+                    return subprocess.CompletedProcess(arguments, 0, "4242\n")
+                raise ProvisionError("command timed out: adb shell ...")
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch("provision_portal.COREPATTERN_EXPLOIT_REMOTE", remote),
+                mock.patch("provision_portal.COREPATTERN_EXPLOIT_SECONDS", seconds),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.start_corepattern_exploit()
+
+        command = next(
+            arguments[1]
+            for arguments in seen
+            if arguments[1].startswith("cd ")
+        )
+        self.assertIn(remote, command)
+        self.assertIn(f"--seconds {seconds}", command)
+        self.assertNotIn("./portal-exploit", command)
+        self.assertIn(
+            f"COREPATTERN_EXPLOIT_STARTED seconds={seconds}",
+            output.getvalue(),
+        )
+
+    def test_corepattern_exploit_fails_the_attempt_when_the_exploit_did_not_start(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+            )
+            provisioner.target = self.aloha_target()
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            output = io.StringIO()
+
+            def adb_run(arguments, timeout=None, check=False):
+                if len(arguments) > 1 and arguments[1].startswith(
+                    "cd /data/local/tmp"
+                ):
+                    return subprocess.CompletedProcess(
+                        arguments, 1, "error: cannot connect to daemon\n"
+                    )
+                return subprocess.CompletedProcess(
+                    arguments, 0, boot_id + "\n"
+                )
+
+            with (
+                mock.patch.object(provisioner, "prepare_corepattern_files"),
+                mock.patch.object(provisioner, "install_corepattern_runner"),
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(
+                    provisioner, "wait_corepattern_helper"
+                ) as wait,
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                self.assertFalse(provisioner.corepattern_exploit(1))
+
+        wait.assert_not_called()
+        self.assertIn("the exploit did not start", output.getvalue())
+        self.assertIn("early_failure=1", output.getvalue())
+        self.assertNotIn("COREPATTERN_EXPLOIT_STARTED", output.getvalue())
+
     def test_ota_prep_success_keeps_the_armed_exploit_running(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             provisioner = PortalProvisioner(
@@ -5446,6 +5715,260 @@ Write-Output ('SINGLE: ' + $single.Detail)
             complete.index("Stop-SetupScreenHeartbeat"),
             complete.index("uninstall"),
         )
+
+    def test_the_revert_puts_the_app_verifier_state_back(self) -> None:
+        path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not path.is_file():
+            self.skipTest("the OTA revert script is not part of this checkout")
+        text = path.read_text(encoding="utf-8")
+        getter = re.search(
+            r"function Get-AppVerifierState \{(.*?)^\}", text, re.S | re.M
+        )
+        restorer = re.search(
+            r"function Restore-AppVerifier \{(.*?)^\}", text, re.S | re.M
+        )
+        if not getter or not restorer:
+            self.fail("the revert script has no app verifier functions")
+        script = self.screen_harness(
+            """
+$script:Commands = New-Object System.Collections.Generic.List[string]
+$script:VerifierEnable = '1'
+$script:AdbVerify = 'null'
+$script:PackageListed = $true
+$script:PackageDisabled = $false
+$script:ListCode = 0
+function Get-PortalSetting {
+    param([string]$Namespace, [string]$Name)
+    if ($Name -eq 'package_verifier_enable') { return $script:VerifierEnable }
+    if ($Name -eq 'verifier_verify_adb_installs') { return $script:AdbVerify }
+    return 'null'
+}
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $joined = $AdbArgs -join ' '
+    $script:Commands.Add($joined)
+    if ($joined -match 'pm list packages -u com\\.facebook\\.appverifier') {
+        $out = if ($script:PackageListed) { 'package:com.facebook.appverifier' } else { '' }
+        return [pscustomobject]@{ Output = $out; Code = $script:ListCode }
+    }
+    if ($joined -match 'pm list packages -d -u') {
+        $out = if ($script:PackageDisabled) { 'package:com.facebook.appverifier' } else { '' }
+        return [pscustomobject]@{ Output = $out; Code = 0 }
+    }
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+function Get-AppVerifierState {"""
+            + getter.group(1)
+            + """
+}
+function Restore-AppVerifier {"""
+            + restorer.group(1)
+            + """
+}
+$state = Get-AppVerifierState
+'STATE: ' + ($state | ConvertTo-Json -Compress)
+Restore-AppVerifier -State $state
+foreach ($command in $script:Commands) { 'CMD: ' + $command }
+$script:Commands.Clear()
+$script:VerifierEnable = '0'
+$script:AdbVerify = '0'
+$script:PackageDisabled = $true
+$state = Get-AppVerifierState
+'STATE2: ' + ($state | ConvertTo-Json -Compress)
+Restore-AppVerifier -State $state
+foreach ($command in $script:Commands) { 'CMD2: ' + $command }
+$script:Commands.Clear()
+$script:ListCode = 1
+try { $null = Get-AppVerifierState; 'STATE3: read did not fail' } catch { 'STATE3: ' + $_.Exception.Message }
+"""
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        first = json.loads(re.search(r"^STATE: (.*)$", result.stdout, re.M).group(1))
+        self.assertEqual(
+            first,
+            {
+                "package_verifier_enable": "1",
+                "verifier_verify_adb_installs": "null",
+                "app_verifier_present": True,
+                "app_verifier_disabled": False,
+            },
+        )
+        commands = re.findall(r"^CMD: (.*)$", result.stdout, re.M)
+        self.assertIn("shell settings put global package_verifier_enable 1", commands)
+        self.assertIn("shell settings delete global verifier_verify_adb_installs", commands)
+        self.assertIn("shell pm enable --user 0 com.facebook.appverifier", commands)
+        second = json.loads(re.search(r"^STATE2: (.*)$", result.stdout, re.M).group(1))
+        self.assertEqual(second["app_verifier_disabled"], True)
+        commands = re.findall(r"^CMD2: (.*)$", result.stdout, re.M)
+        self.assertIn("shell settings put global package_verifier_enable 0", commands)
+        self.assertIn("shell settings put global verifier_verify_adb_installs 0", commands)
+        self.assertIn("shell pm disable-user --user 0 com.facebook.appverifier", commands)
+        failed = re.search(r"^STATE3: (.*)$", result.stdout, re.M)
+        if not failed:
+            self.fail("the harness printed no state for the failed read")
+        self.assertIn("Could not read whether Meta's app verifier package is there", failed.group(1))
+
+    def test_the_revert_reads_the_verifier_before_it_turns_it_off(self) -> None:
+        path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not path.is_file():
+            self.skipTest("the OTA revert script is not part of this checkout")
+        text = path.read_text(encoding="utf-8")
+        capture = text.index("$verifier = Get-AppVerifierState")
+        self.assertLess(capture, text.index("Disable-AppVerifier", capture), str(path))
+        self.assertIn("-Verifier $verifier", text, str(path))
+        cleanup = re.search(r"function Invoke-Cleanup \{(.*?)^\}", text, re.S | re.M)
+        if not cleanup:
+            self.fail("the revert script has no cleanup")
+        self.assertIn("Restore-AppVerifier", cleanup.group(1))
+        self.assertIn('$saved.PSObject.Properties["verifier"]', cleanup.group(1))
+
+    def test_the_revert_refuses_a_failed_read_of_the_verifier_package_state(self) -> None:
+        path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not path.is_file():
+            self.skipTest("the OTA revert script is not part of this checkout")
+        text = path.read_text(encoding="utf-8")
+        getter = re.search(
+            r"function Get-AppVerifierState \{(.*?)^\}", text, re.S | re.M
+        )
+        if not getter:
+            self.fail("the revert script has no app verifier state function")
+        script = self.screen_harness(
+            """
+$script:DisabledListCode = 1
+function Get-PortalSetting {
+    param([string]$Namespace, [string]$Name)
+    if ($Name -eq 'package_verifier_enable') { return '0' }
+    if ($Name -eq 'verifier_verify_adb_installs') { return '0' }
+    return 'null'
+}
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $joined = $AdbArgs -join ' '
+    if ($joined -match 'pm list packages -u com\\.facebook\\.appverifier') {
+        return [pscustomobject]@{ Output = 'package:com.facebook.appverifier'; Code = 0 }
+    }
+    if ($joined -match 'pm list packages -d -u') {
+        return [pscustomobject]@{ Output = ''; Code = $script:DisabledListCode }
+    }
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+function Get-AppVerifierState {"""
+            + getter.group(1)
+            + """
+}
+try {
+    $state = Get-AppVerifierState
+    'RESULT: ' + ($state | ConvertTo-Json -Compress)
+} catch {
+    'RESULT: ' + $_.Exception.Message
+}
+"""
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        answer = re.search(r"^RESULT: (.*)$", result.stdout, re.M)
+        if not answer:
+            self.fail("the harness printed no result")
+        self.assertIn(
+            "Could not read whether Meta's app verifier package is disabled",
+            answer.group(1),
+        )
+
+    def test_the_revert_does_not_pass_off_the_old_snapshot_verifier_state(self) -> None:
+        path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not path.is_file():
+            self.skipTest("the OTA revert script is not part of this checkout")
+        text = path.read_text(encoding="utf-8")
+        cleanup = re.search(r"function Invoke-Cleanup \{(.*?)^\}", text, re.S | re.M)
+        if not cleanup:
+            self.fail("the revert script has no cleanup")
+        script = self.screen_harness(
+            """
+$script:Commands = New-Object System.Collections.Generic.List[string]
+$script:Restored = $null
+function Read-SessionState { return $script:SavedState }
+function Mark-SessionStateRestored { }
+function Restore-AppVerifier { param($State) $script:Restored = $State }
+function Stop-OtaServerProcess { }
+function Stop-Guard { }
+function Wait-GuardTunnelGone { param([int]$TimeoutSeconds = 60) return 'gone' }
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $script:Commands.Add(($AdbArgs -join ' '))
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+function Invoke-Cleanup {"""
+            + cleanup.group(1)
+            + """
+}
+$script:VerifierBefore = [pscustomobject]@{
+    package_verifier_enable = '0'; verifier_verify_adb_installs = '0'
+    app_verifier_present = $true; app_verifier_disabled = $true
+}
+$script:SavedState = [pscustomobject]@{
+    schema = 2; mode = 'off'; specifier = 'null'; always_on_vpn_app = ''; restored = $false
+}
+$script:CleanedUp = $false
+$script:GuardStarted = $false
+$script:SessionStateInUse = $true
+$script:AlwaysOnVpnSet = $false
+$script:AlwaysOnVpnBefore = ''
+$script:ServerProcess = $null
+Invoke-Cleanup
+if ($null -eq $script:Restored) { 'OLD-RESTORED: none' } else { 'OLD-RESTORED: ' + ($script:Restored | ConvertTo-Json -Compress) }
+foreach ($command in $script:Commands) { 'OLD-CMD: ' + $command }
+$script:Commands.Clear()
+$script:Restored = $null
+$script:CleanedUp = $false
+$script:SavedState = [pscustomobject]@{
+    schema = 3; mode = 'off'; specifier = 'null'; always_on_vpn_app = ''
+    verifier = [pscustomobject]@{
+        package_verifier_enable = '1'; verifier_verify_adb_installs = 'null'
+        app_verifier_present = $true; app_verifier_disabled = $false
+    }
+    restored = $false
+}
+Invoke-Cleanup
+if ($null -eq $script:Restored) { 'NEW-RESTORED: none' } else { 'NEW-RESTORED: ' + ($script:Restored | ConvertTo-Json -Compress) }
+"""
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("OLD-RESTORED: none", result.stdout)
+        self.assertEqual(
+            result.stdout.count("do not include the app verification state"), 1
+        )
+        old_commands = re.findall(r"^OLD-CMD: (.*)$", result.stdout, re.M)
+        self.assertIn("shell settings put global private_dns_mode off", old_commands)
+        self.assertIn("shell settings delete secure always_on_vpn_app", old_commands)
+        restored = json.loads(
+            re.search(r"^NEW-RESTORED: (.*)$", result.stdout, re.M).group(1)
+        )
+        self.assertEqual(
+            restored,
+            {
+                "package_verifier_enable": "1",
+                "verifier_verify_adb_installs": "null",
+                "app_verifier_present": True,
+                "app_verifier_disabled": False,
+            },
+        )
+
+    def test_the_revert_tells_a_portal_that_did_not_restart_what_to_do(self) -> None:
+        path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not path.is_file():
+            self.skipTest("the OTA revert script is not part of this checkout")
+        text = path.read_text(encoding="utf-8")
+        ready = text.index("$outcome = Restart-Portal")
+        back = text.index('if ($outcome -eq "back") {', ready)
+        gone = text.index('if ($outcome -ne "restarted") {', back)
+        branch = text[back:gone]
+        self.assertIn("Restart the Portal by hand", branch, str(path))
+        self.assertIn("$script:FirmwareWord", branch, str(path))
+        self.assertNotIn("Write-AdbRecoveryHint", branch, str(path))
+        gone_branch = text[gone : text.index("Wait-PortalReady -TimeoutSeconds 180", gone)]
+        self.assertIn("Write-AdbRecoveryHint", gone_branch, str(path))
 
     @staticmethod
     def step_table_keys(text: str) -> dict[int, set[str]]:

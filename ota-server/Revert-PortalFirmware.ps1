@@ -39,6 +39,11 @@ $script:AdbHintNextRun   = "Then run Revert-PortalFirmware.cmd again; it starts 
 $script:AlwaysOnVpnBefore = ""
 $script:AlwaysOnVpnSet    = $false
 
+# The app-verification state this run found, read before the guard APK install
+# turns it off, so the end of the run can put it back when no saved settings
+# hold a state of their own.
+$script:VerifierBefore    = $null
+
 # True once this run owns the saved settings: it has written a new snapshot or
 # kept one an earlier run left behind. The end of the run only puts settings back
 # when it owns them, so a run that fails before that point leaves them alone.
@@ -241,17 +246,18 @@ function Get-PortalSetting {
 # but never changed, so restoring the mode is all that is needed. The always-on
 # VPN app is recorded too, because the run makes the guard that app for a while.
 function Save-SessionState {
-    param([string]$Mode, [string]$Specifier, [string]$AlwaysOnVpn = "")
+    param([string]$Mode, [string]$Specifier, [string]$AlwaysOnVpn = "", $Verifier = $null)
     $state = [ordered]@{
-        schema            = 2
+        schema            = 3
         created_at        = (Get-Date -Format o)
         mode              = $Mode
         specifier         = $Specifier
         always_on_vpn_app = $AlwaysOnVpn
+        verifier          = $Verifier
         restored          = $false
     }
     New-Item -ItemType Directory -Force -Path (Split-Path $script:SessionStateFile -Parent) | Out-Null
-    $json = ($state | ConvertTo-Json) + [Environment]::NewLine
+    $json = ($state | ConvertTo-Json -Depth 4) + [Environment]::NewLine
     [IO.File]::WriteAllText($script:SessionStateFile, $json, (New-Object System.Text.UTF8Encoding($false)))
     Write-Host "Private DNS setting saved: $script:SessionStateFile"
 }
@@ -265,8 +271,72 @@ function Mark-SessionStateRestored {
     $state = Read-SessionState
     if (-not $state) { return }
     $state.restored = $true
-    $json = ($state | ConvertTo-Json) + [Environment]::NewLine
+    $json = ($state | ConvertTo-Json -Depth 4) + [Environment]::NewLine
     [IO.File]::WriteAllText($script:SessionStateFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+
+# --- Meta's app verifier ------------------------------------------------------
+
+# The app-verification state this run changes to install the guard APK. Meta's
+# verifier rejects every app not signed by Facebook, so the install needs it off.
+function Get-AppVerifierState {
+    $state = [ordered]@{
+        package_verifier_enable      = (Get-PortalSetting -Namespace "global" -Name "package_verifier_enable")
+        verifier_verify_adb_installs = (Get-PortalSetting -Namespace "global" -Name "verifier_verify_adb_installs")
+        app_verifier_present         = $false
+        app_verifier_disabled        = $false
+    }
+    $listed = Invoke-AdbQuiet shell "pm list packages -u com.facebook.appverifier"
+    if ($listed.Code -ne 0) {
+        throw "Could not read whether Meta's app verifier package is there (adb said: $($listed.Output))."
+    }
+    foreach ($line in ("$($listed.Output)" -split "`r?`n")) {
+        if ($line.Trim() -eq "package:com.facebook.appverifier") { $state.app_verifier_present = $true }
+    }
+    if ($state.app_verifier_present) {
+        $disabled = Invoke-AdbQuiet shell "pm list packages -d -u"
+        if ($disabled.Code -ne 0) {
+            throw "Could not read whether Meta's app verifier package is disabled (adb said: $($disabled.Output))."
+        }
+        foreach ($line in ("$($disabled.Output)" -split "`r?`n")) {
+            if ($line.Trim() -eq "package:com.facebook.appverifier") { $state.app_verifier_disabled = $true }
+        }
+    }
+    return $state
+}
+
+# Puts the state Get-AppVerifierState read back. A setting that was not set is
+# deleted again rather than written, so the Portal is left as this run found it.
+function Restore-AppVerifier {
+    param($State)
+    $failures = @()
+    foreach ($entry in @(
+        @{ Name = "package_verifier_enable";      Value = "$($State.package_verifier_enable)" },
+        @{ Name = "verifier_verify_adb_installs"; Value = "$($State.verifier_verify_adb_installs)" }
+    )) {
+        if (-not $entry.Value -or $entry.Value -eq "null") {
+            $r = Invoke-AdbQuiet shell "settings delete global $($entry.Name)"
+        } else {
+            $r = Invoke-AdbQuiet shell "settings put global $($entry.Name) $($entry.Value)"
+        }
+        if ($r.Code -ne 0) {
+            $failures += "$($entry.Name): $($r.Output)"
+        }
+    }
+    if ($State.app_verifier_present) {
+        if ($State.app_verifier_disabled) {
+            $r = Invoke-AdbQuiet shell "pm disable-user --user 0 com.facebook.appverifier"
+        } else {
+            $r = Invoke-AdbQuiet shell "pm enable --user 0 com.facebook.appverifier"
+        }
+        if ($r.Code -ne 0) {
+            $failures += "com.facebook.appverifier: $($r.Output)"
+        }
+    }
+    if ($failures.Count -gt 0) {
+        throw ($failures -join "; ")
+    }
 }
 
 
@@ -757,6 +827,34 @@ function Invoke-Cleanup {
         $didSomething = $true
     }
 
+    $verifierRestore = $null
+    if ($saved -and $script:SessionStateInUse) {
+        if ($saved.PSObject.Properties["verifier"]) {
+            $verifierRestore = $saved.verifier
+        } else {
+            # A snapshot written before the verifier state was recorded holds nothing
+            # to put back; the state this run found is the earlier run's, not the
+            # user's, so the run reports it rather than restoring it.
+            Write-Bad ("The settings an earlier run saved do not include the app verification state, " +
+                       "so the Portal's own setting from before that run cannot be put back. On a " +
+                       "Portal that OpenPortal set up, app verification is off on purpose.")
+        }
+    } elseif ($script:VerifierBefore) {
+        $verifierRestore = $script:VerifierBefore
+    }
+    if ($verifierRestore) {
+        try {
+            Write-Notice "Putting the Portal's app verification settings back."
+            Restore-AppVerifier -State $verifierRestore
+            Write-Ok "The Portal's app verification settings are back the way this run found them."
+        } catch {
+            $settingsPutBack = $false
+            Write-Bad ("Could not put the Portal's app verification settings back: $($_.Exception.Message) " +
+                       "Run this script again to try again.")
+        }
+        $didSomething = $true
+    }
+
     if ($saved -and $script:SessionStateInUse -and $settingsPutBack) {
         try {
             Mark-SessionStateRestored
@@ -956,23 +1054,29 @@ try {
         throw ("Missing the DNS guard app: $guardApk  (build it with the dns-guard Makefile on a Linux " +
                "build host, or restore it from the release bundle.)")
     }
-    Disable-AppVerifier
-    Install-Apk $guardApk $script:GuardPackage
 
     $dnsMode = Get-PortalSetting -Namespace "global" -Name "private_dns_mode"
     $dnsSpecifier = Get-PortalSetting -Namespace "global" -Name "private_dns_specifier"
     $vpnApp = Get-PortalSetting -Namespace "secure" -Name "always_on_vpn_app"
     if ($vpnApp -eq "null") { $vpnApp = "" }
+    # The guard APK is not signed by Facebook, so the install below turns app
+    # verification off; its state is read first, before anything is changed.
+    $verifier = Get-AppVerifierState
     # A snapshot that was saved but not put back is never overwritten: after a
     # hard stop the settings on the Portal are this script's own, not the user's.
     $saved = Read-SessionState
     if (-not $saved -or $saved.restored) {
-        Save-SessionState -Mode $dnsMode -Specifier $dnsSpecifier -AlwaysOnVpn $vpnApp
+        Save-SessionState -Mode $dnsMode -Specifier $dnsSpecifier -AlwaysOnVpn $vpnApp -Verifier $verifier
     } else {
         Write-Notice "Keeping the settings an earlier run saved (it was stopped before it put them back)."
     }
     $script:SessionStateInUse = $true
     $script:AlwaysOnVpnBefore = $vpnApp
+    $script:VerifierBefore = $verifier
+
+    Disable-AppVerifier
+    Install-Apk $guardApk $script:GuardPackage
+
     if ($dnsMode -ne "off") {
         $dnsModeWas = if (-not $dnsMode -or $dnsMode -eq "null") { "not set" } else { "'$dnsMode'" }
         Write-Host "Turning Private DNS off (it was $dnsModeWas) so the Portal asks the guard."
@@ -1069,6 +1173,12 @@ try {
                 -Invalid "Invalid key, please type [Y] to restart it now or [N] to restart it yourself later.") {
             Write-Notice "Restarting the Portal."
             $outcome = Restart-Portal
+            if ($outcome -eq "back") {
+                throw ("The Portal answered again without restarting, so the $script:FirmwareWord firmware is " +
+                       "not installed yet. Restart the Portal by hand (hold the power button, or unplug it and " +
+                       "plug it back in); the install finishes on that restart. You do not need to run this " +
+                       "script again.")
+            }
             if ($outcome -ne "restarted") {
                 Write-AdbRecoveryHint -NextRun $script:AdbHintNextRun
                 throw "The Portal did not come back after the restart."

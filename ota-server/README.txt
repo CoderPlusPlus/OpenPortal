@@ -79,8 +79,11 @@ before anything happens. Then it works through these steps, printing what it is 
 
 At the end of every run, whether it worked or not, the script stops the little update server on your
 PC and puts the Portal's own settings back: the update lookups point at Meta again, and the Private
-DNS and always-on VPN settings are the ones it found. That means the Portal can update itself again
-afterwards. If you want Meta's updates blocked, run OpenPortal again when you are done.
+DNS, always-on VPN and app verification settings are the ones it found. The run turns Meta's app
+verification off while it installs its own app, and the end of the run puts back the state it found.
+On a Portal that OpenPortal set up, app verification is off on purpose and the run leaves it that
+way, so the Play Store can keep installing apps. If you want Meta's updates blocked, run OpenPortal
+again when you are done.
 
 
 While it runs
@@ -97,7 +100,8 @@ stop the script early, the screen shows what happened, and it stays there until 
 clears it.
 
 If you stop the script early with Ctrl+C, it still tidies up: it turns the update lookups off, puts
-the Portal's Private DNS and always-on VPN settings back, and stops the update server.
+the Portal's Private DNS, always-on VPN and app verification settings back, and stops the update
+server.
 
 
 The risk warning

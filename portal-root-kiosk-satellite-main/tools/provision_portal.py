@@ -149,6 +149,9 @@ REMOTE_WIPE_COMPONENTS = (
 COREPATTERN_EXPLOIT_LOCAL = ROOT / "exploit-corepattern/build/portal-exploit"
 COREPATTERN_PACKAGES_LOCAL = ROOT / "exploit-corepattern/build/portal-packages"
 COREPATTERN_EXPLOIT_REMOTE = "/data/local/tmp/portal-exploit"
+COREPATTERN_EXPLOIT_DIRECTORY = COREPATTERN_EXPLOIT_REMOTE.rsplit("/", 1)[0]
+COREPATTERN_EXPLOIT_PROCESS = COREPATTERN_EXPLOIT_REMOTE.rsplit("/", 1)[-1]
+COREPATTERN_EXPLOIT_SECONDS = 1500
 COREPATTERN_PACKAGES_REMOTE = "/data/local/tmp/portal-packages"
 COREPATTERN_PACKAGES_WARM_REMOTE = "/data/local/tmp/portal-packages.warm"
 COREPATTERN_ADB_BOOT_LOCAL = ROOT / "exploit-corepattern/build/portal-adb-boot"
@@ -182,6 +185,7 @@ COREPATTERN_PACKAGES_DUMP_REMOTE = "/data/local/tmp/portal-packages.dump"
 # This exact exploit line marks the stage 5 writes as landed, just before the child crash.
 COREPATTERN_ARMED_MARKER = "[+] stage 5: /sys/fs/selinux/enforce reads '0'"
 COREPATTERN_POLL_SECONDS = 3
+COREPATTERN_PIDOF_ATTEMPTS = 3
 # Privileged actions the corepattern route has not ported; the GhostLock route still runs them.
 COREPATTERN_UNPORTED_ACTIONS = (
     "audio",
@@ -5615,25 +5619,67 @@ class PortalProvisioner:
             flush=True,
         )
 
+    def corepattern_exploit_running(self) -> bool:
+        """Report whether the exploit process runs, retrying a read that cannot answer.
+
+        pidof reports a missing process with a non-zero exit and no output, while
+        a read that times out or answers with an adb error says nothing about the
+        process; those are tried again before the exploit is declared absent.
+        """
+        for attempt in range(1, COREPATTERN_PIDOF_ATTEMPTS + 1):
+            detail = ""
+            try:
+                result = self.adb_run(
+                    ["shell", "pidof", COREPATTERN_EXPLOIT_PROCESS], timeout=10
+                )
+            except ProvisionError as exc:
+                detail = str(exc)
+            else:
+                output = result.stdout.strip()
+                if re.fullmatch(r"\d+(?:\s+\d+)*", output):
+                    return True
+                if result.returncode != 0 and not output:
+                    return False
+                detail = f"rc={result.returncode} output={output!r}"
+            if attempt < COREPATTERN_PIDOF_ATTEMPTS:
+                print(
+                    f"COREPATTERN_PIDOF_RETRY attempt={attempt} detail={detail}",
+                    flush=True,
+                )
+            else:
+                print(f"COREPATTERN_PIDOF_FAILED detail={detail}", flush=True)
+        return False
+
     def start_corepattern_exploit(self) -> None:
         command = (
-            "cd /data/local/tmp && nohup sh -c "
-            "'./portal-exploit --stage 5 --payload dfree --seconds 1500 "
+            f"cd {COREPATTERN_EXPLOIT_DIRECTORY} && nohup sh -c "
+            f"'{COREPATTERN_EXPLOIT_REMOTE} --stage 5 --payload dfree "
+            f"--seconds {COREPATTERN_EXPLOIT_SECONDS} "
             f"> {COREPATTERN_ARM_LOG_REMOTE} 2>&1; "
             f"echo DONE >> {COREPATTERN_ARM_LOG_REMOTE}' "
             ">/dev/null 2>&1 &"
         )
-        result: subprocess.CompletedProcess[str] | None = None
         try:
             result = self.adb_run(["shell", command], timeout=30)
         except ProvisionError as exc:
+            # A healthy launch also times out here: the detached exploit keeps
+            # the adb client hanging, so the process list tells the two apart.
+            if not self.corepattern_exploit_running():
+                raise ProvisionError(
+                    "the exploit did not start: the start command timed out "
+                    f"and no {COREPATTERN_EXPLOIT_PROCESS} process is running"
+                ) from exc
             print(f"COREPATTERN_START_DETACHED timeout=30 detail={exc}")
-        if result is not None and result.returncode != 0:
-            print(
-                f"COREPATTERN_START_RC rc={result.returncode} "
-                f"output={result.stdout.strip()}"
-            )
-        print("COREPATTERN_EXPLOIT_STARTED seconds=1500", flush=True)
+        else:
+            if result.returncode != 0:
+                raise ProvisionError(
+                    "the exploit did not start: the start command exited with "
+                    f"rc={result.returncode}: {result.stdout.strip()}"
+                )
+        print(
+            f"COREPATTERN_EXPLOIT_STARTED seconds={COREPATTERN_EXPLOIT_SECONDS}",
+            flush=True,
+        )
 
     @staticmethod
     def corepattern_arm_failure(arm_log: str, armed: bool) -> str:
@@ -5845,8 +5891,12 @@ class PortalProvisioner:
                 "could not read the device boot id before the corepattern "
                 f"run: {boot_id!r}"
             )
-        self.start_corepattern_exploit()
-        success, reason = self.wait_corepattern_helper(attempt, boot_id)
+        try:
+            self.start_corepattern_exploit()
+        except ProvisionError as exc:
+            success, reason = False, str(exc)
+        else:
+            success, reason = self.wait_corepattern_helper(attempt, boot_id)
         print(
             f"COREPATTERN_RESULT attempt={attempt} success={int(success)} "
             f"reason={reason}",

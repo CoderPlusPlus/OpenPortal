@@ -278,11 +278,11 @@ The patch locations are found by scanning each running program for the text land
 work on either firmware version without a list of addresses, and they refuse to patch at all if
 the landmarks are not there.
 
-The DNS guard then runs in redirect mode, so the two update names point at the PC, and an
-update check is triggered. The preparation reboots the Portal, so the revert route makes the
-guard the Portal's always-on VPN app and the guard starts itself again after a reboot: the
-redirect is still in place when the Portal asks for the update. The PC serves the manifest
-and the firmware file.
+The DNS guard then runs in redirect mode, so the two update names point at the PC. The preparation
+starts with a reboot of the Portal, so the revert route makes the guard the Portal's always-on VPN
+app beforehand and the guard starts itself again on that reboot. Once the Portal is on the fresh
+boot, the preparation applies the two patches and broadcasts the update check. The redirect is still
+in place when the Portal asks for the update, and the PC serves the manifest and the firmware file.
 
 The firmware file is not part of the project; the user provides it. The steps for running
 the server and the revert are in the readme in the [ota-server](../../ota-server) folder.
