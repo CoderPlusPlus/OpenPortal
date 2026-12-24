@@ -5337,6 +5337,168 @@ foreach ($step in $script:Steps) { 'STEP: ' + $step }
             .replace("__WATCHER__", watcher.group(1))
         )
 
+    def phase5_script(
+        self,
+        *,
+        do_install: bool,
+        remove_old: bool | None = None,
+        parts: int = 1,
+        client: str = "known",
+        installed: str = "other",
+        install_kinds: tuple[str, ...] = ("ok",),
+    ) -> str:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        bodies = {}
+        for name in (
+            "Get-SignatureHashCode",
+            "Get-InstalledMessengerHash",
+            "Invoke-Phase5",
+        ):
+            found = re.search(
+                r"function " + name + r" \{(.*?)^\}", text, re.S | re.M
+            )
+            if not found:
+                self.fail(f"the launcher has no {name}")
+            bodies[name] = found.group(1)
+        cert = re.search(r'\$script:MessengerCertHex = "([0-9a-fA-F]+)"', text)
+        if not cert:
+            self.fail("the launcher has no Messenger certificate")
+
+        answers = [do_install]
+        if remove_old is not None:
+            answers.append(remove_old)
+        answer_list = ", ".join(
+            "$true" if value else "$false" for value in answers
+        )
+        kind_list = ", ".join(f"'{kind}'" for kind in install_kinds)
+        part_list = ", ".join(
+            f"'C:\\fake\\part{number}.apk'" for number in range(1, parts + 1)
+        )
+        client_hex = "$script:CertHex" if client == "known" else "'deadbeef'"
+        if installed == "known":
+            installed_hash = "$script:KnownHash"
+        elif installed == "other":
+            installed_hash = "Get-SignatureHashCode 'deadbeef'"
+        else:
+            installed_hash = "''"
+        installed_flag = "$false" if installed == "absent" else "$true"
+
+        harness = r"""
+$script:Log = New-Object System.Collections.Generic.List[string]
+$script:Commands = New-Object System.Collections.Generic.List[string]
+$script:Answers = New-Object System.Collections.Queue
+foreach ($answer in @(__ANSWERS__)) { $script:Answers.Enqueue($answer) }
+$script:InstallQueue = New-Object System.Collections.Queue
+foreach ($kind in @(__INSTALL_KINDS__)) { $script:InstallQueue.Enqueue($kind) }
+$script:Installed = __INSTALLED_BOOL__
+$script:ClientHex = __CLIENT__
+$script:Base = 'C:\fake\base.apk'
+$script:Parts = @(__PARTS__)
+
+function Write-Phase { param([string]$m) $script:Log.Add("PHASE: $m") }
+function Write-Ok { param([string]$m) $script:Log.Add("OK: $m") }
+function Write-Notice { param([string]$m) $script:Log.Add("NOTICE: $m") }
+function Write-AdbRecoveryHint { }
+function Resolve-Serial { }
+function Wait-PortalReady { param([int]$TimeoutSeconds = 120) return $true }
+function Set-SetupScreenStep { param([int]$Phase, [string]$Key, [string]$State) $script:Log.Add("STEP: $Phase/$Key=$State") }
+function Set-PresenceMessengerTrust { param([string]$ClientCertHex) $script:Log.Add("PATCH: $ClientCertHex") }
+function Disable-AppVerifier { }
+function Get-MessengerApk { return [pscustomobject]@{ Base = $script:Base; Parts = $script:Parts } }
+function Get-ApkSignerCert { param([string]$Apk, [int]$Sdk) return [pscustomobject]@{ Hex = $script:ClientHex; Sha256 = '0011223344556677' } }
+function Test-PackageInstalled { param([string]$Package) return $script:Installed }
+function Invoke-Adb {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $script:Commands.Add('ADB: ' + ($AdbArgs -join ' '))
+    return ''
+}
+function Read-YesNo {
+    param([Parameter(Mandatory)][string]$Prompt, [Parameter(Mandatory)][string]$Invalid)
+    if ($script:Answers.Count -eq 0) { throw "unexpected question: $Prompt" }
+    $script:Log.Add('ASK: ' + $Prompt)
+    return $script:Answers.Dequeue()
+}
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $joined = $AdbArgs -join ' '
+    $script:Commands.Add('Q: ' + $joined)
+    if ($joined -match 'presence') {
+        return [pscustomobject]@{ Output = "past signatures:[$($script:KnownHash)]"; Code = 0 }
+    }
+    if ($joined -match 'ro\.build\.version\.sdk') {
+        return [pscustomobject]@{ Output = '29'; Code = 0 }
+    }
+    if ($joined -match 'dumpsys package com\.facebook\.orca') {
+        if ($script:InstalledHash) {
+            return [pscustomobject]@{ Output = "signatures:[$($script:InstalledHash)] versionName=1.0"; Code = 0 }
+        }
+        return [pscustomobject]@{ Output = 'versionName=1.0'; Code = 0 }
+    }
+    if ($joined -match '^install') {
+        $kind = if ($script:InstallQueue.Count -gt 0) { $script:InstallQueue.Dequeue() } else { 'ok' }
+        if ($kind -eq 'fail-sig') {
+            return [pscustomobject]@{ Output = 'adb: failed to install: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Package com.facebook.orca signatures do not match previously installed version; ignoring!]'; Code = 1 }
+        }
+        if ($kind -eq 'fail-other') {
+            return [pscustomobject]@{ Output = 'adb: failed to install: Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]'; Code = 1 }
+        }
+        return [pscustomobject]@{ Output = 'Success'; Code = 0 }
+    }
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+
+function Get-SignatureHashCode {__SIGHASH__
+}
+function Get-InstalledMessengerHash {__INSTHASH__
+}
+$script:CertHex = '__CERTHEX__'
+$script:MessengerCertHex = $script:CertHex
+$script:KnownHash = Get-SignatureHashCode $script:CertHex
+$script:InstalledHash = __INSTALLED_HASH__
+function Invoke-Phase5 {__PHASE5__
+}
+
+try {
+    Invoke-Phase5
+    'RESULT: ok'
+} catch {
+    'RESULT: threw ' + $_.Exception.Message
+}
+foreach ($entry in $script:Log) { 'LOG: ' + $entry }
+foreach ($command in $script:Commands) { 'CMD: ' + $command }
+"""
+        return self.screen_harness(
+            harness.replace("__ANSWERS__", answer_list)
+            .replace("__INSTALL_KINDS__", kind_list)
+            .replace("__INSTALLED_BOOL__", installed_flag)
+            .replace("__CLIENT__", client_hex)
+            .replace("__PARTS__", part_list)
+            .replace("__SIGHASH__", bodies["Get-SignatureHashCode"])
+            .replace("__INSTHASH__", bodies["Get-InstalledMessengerHash"])
+            .replace("__PHASE5__", bodies["Invoke-Phase5"])
+            .replace("__CERTHEX__", cert.group(1))
+            .replace("__INSTALLED_HASH__", installed_hash)
+        )
+
+    def run_phase5(self, **options: object) -> tuple[str, list[str], list[str]]:
+        result = self.run_screen_powershell(self.phase5_script(**options))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        outcome = next(
+            (line[len("RESULT: ") :] for line in lines if line.startswith("RESULT: ")),
+            None,
+        )
+        if outcome is None:
+            self.fail("the phase 5 harness printed no result")
+        log = [line[len("LOG: ") :] for line in lines if line.startswith("LOG: ")]
+        commands = [
+            line[len("CMD: ") :] for line in lines if line.startswith("CMD: ")
+        ]
+        return outcome, log, commands
+
     def run_screen_powershell(
         self, script: str
     ) -> subprocess.CompletedProcess[str]:
@@ -7302,21 +7464,50 @@ Write-Output ('SINGLE: ' + $single.Detail)
         self.assertIn("$script:SetupScreenLive", beat)
         self.assertIn("Get-AdbPath", beat)
         self.assertIn("Get-DeviceArgs", beat)
-        self.assertIn("$script:SetupScreenPackage", beat)
-        self.assertIn("am broadcast", beat)
-        self.assertIn("-a $Package.BEAT", beat)
-        self.assertIn("-n $Package/.BeatReceiver", beat)
-        # The beat is a broadcast, so it never brings the screen to the front.
+        self.assertIn("$script:SetupScreenBeatProperty", beat)
+        # The beat stamps a property, which never brings the screen to the front.
+        self.assertIn("setprop", beat)
+        self.assertNotIn("am broadcast", beat)
         self.assertNotIn("am start", beat)
-        self.assertIn("Start-Sleep -Seconds 5", beat)
-        self.assertIn("| Out-Null", beat)
+        # Every beat has to carry a new value, or the screen reads it as no beat at all.
+        self.assertIn("[DateTime]::UtcNow.Ticks", beat)
+        self.assertLess(beat.index("UtcNow.Ticks"), beat.index("$beat.Start()"))
+        self.assertIn("RedirectStandardOutput = $true", beat)
+        self.assertIn("RedirectStandardError = $true", beat)
+        # The redirected output has to be read or a chatty beat blocks on the pipe.
+        self.assertIn("$beat.BeginOutputReadLine()", beat)
+        self.assertIn("$beat.BeginErrorReadLine()", beat)
+        # Each beat goes out on the beat's own schedule, without waiting for the last.
+        self.assertIn("Start-Sleep -Milliseconds $PeriodMs", beat)
+        # A beat still going when it is too old is killed so they cannot pile up.
+        self.assertIn("$live.Age.ElapsedMilliseconds -ge $MaxAgeMs", beat)
+        self.assertIn("$live.Beat.Kill()", beat)
         # The first beat goes at once, before the first sleep.
-        self.assertLess(
-            beat.index("am broadcast"), beat.index("Start-Sleep -Seconds 5")
-        )
+        self.assertLess(beat.index("$beat.Start()"), beat.index("Start-Sleep"))
+        # Stopping kills every beat still running, so none is left behind.
+        cleanup = re.search(r"\} finally \{(.*?)^            \}", beat, re.S | re.M)
+        if not cleanup:
+            self.fail("the beat loop has no cleanup for a stop")
+        self.assertIn("$live.Beat.Kill()", cleanup.group(1))
         self.assertIn("$script:SetupScreenHeartbeat", stop.group(1))
         self.assertIn(".Stop()", stop.group(1))
         self.assertIn(".Dispose()", stop.group(1))
+        # The beats have to come inside the screen's fifteen-second silence, and the age
+        # limit has to be generous enough that a slow beat still lands.
+        period = re.search(r"\$script:SetupScreenBeatPeriodMs = (\d+)", text)
+        age = re.search(r"\$script:SetupScreenBeatMaxAgeMs = (\d+)", text)
+        if not period or not age:
+            self.fail("the helper has no beat period and age limit")
+        self.assertLess(int(period.group(1)), 15000)
+        self.assertGreater(int(age.group(1)), 15000)
+        # The screen has to watch the property the helper stamps.
+        prop = re.search(r'\$script:SetupScreenBeatProperty = "([^"]+)"', text)
+        if not prop:
+            self.fail("the helper has no beat property")
+        reader = ROOT / "setup-screen/src/dev/portal/setupscreen/BeatReader.java"
+        if not reader.is_file():
+            self.fail("the setup screen has no beat reader")
+        self.assertIn(f'"{prop.group(1)}"', reader.read_text(encoding="utf-8"))
 
     def test_the_finished_screen_takes_the_beat_down_before_it_goes_away(
         self,
@@ -7337,6 +7528,147 @@ Write-Output ('SINGLE: ' + $single.Detail)
             complete.index("Stop-SetupScreenHeartbeat"),
             complete.index("uninstall"),
         )
+
+    def test_the_skip_message_follows_what_the_portal_already_holds(self) -> None:
+        cases = (
+            ("absent", "can install Messenger from the Play Store any time"),
+            ("known", "can install Messenger from the Play Store any time"),
+            ("other", "the Play Store cannot install the genuine Messenger over it"),
+            ("unreadable", "could not be read"),
+        )
+        for installed, expected in cases:
+            with self.subTest(installed=installed):
+                outcome, log, commands = self.run_phase5(
+                    do_install=False, installed=installed
+                )
+                self.assertEqual(outcome, "ok")
+                joined = " ".join(log)
+                self.assertIn(expected, joined)
+                # Declining the install asks nothing further and removes nothing.
+                self.assertEqual(
+                    sum(1 for entry in log if entry.startswith("ASK: ")), 1
+                )
+                self.assertFalse(
+                    any("uninstall" in command for command in commands)
+                )
+                if installed == "unreadable":
+                    # A signature that could not be read is not a promise that the
+                    # Play Store can install over whatever is there.
+                    self.assertNotIn(
+                        "can install Messenger from the Play Store any time", joined
+                    )
+
+    def test_the_removal_question_only_follows_a_refused_signature(self) -> None:
+        # An install failure that does not name the signatures throws, and the run
+        # asks nothing beyond the first question.
+        outcome, log, commands = self.run_phase5(
+            do_install=True, installed="other", install_kinds=("fail-other",)
+        )
+        self.assertTrue(outcome.startswith("threw"), outcome)
+        # The harness throws its own "unexpected question" error when a question is
+        # asked with no answer left, so the throw has to name the install failure.
+        self.assertIn("Messenger install failed", outcome)
+        self.assertEqual(sum(1 for entry in log if entry.startswith("ASK: ")), 1)
+        self.assertFalse(any("uninstall" in command for command in commands))
+
+        # The signature failure is the only place the removal question appears.
+        outcome, log, commands = self.run_phase5(
+            do_install=True,
+            remove_old=True,
+            installed="other",
+            install_kinds=("fail-sig", "ok"),
+        )
+        self.assertEqual(outcome, "ok")
+        asks = [i for i, entry in enumerate(log) if entry.startswith("ASK: ")]
+        self.assertEqual(len(asks), 2)
+        refusals = [
+            i for i, entry in enumerate(log) if "refused the install" in entry
+        ]
+        self.assertTrue(refusals)
+        self.assertLess(refusals[-1], asks[1])
+
+    def test_the_refused_install_asks_before_removing_the_old_copy(self) -> None:
+        for parts in (1, 2):
+            with self.subTest(parts=parts):
+                outcome, log, commands = self.run_phase5(
+                    do_install=True,
+                    remove_old=True,
+                    installed="other",
+                    parts=parts,
+                    install_kinds=("fail-sig", "ok"),
+                )
+                self.assertEqual(outcome, "ok")
+                asks = [entry for entry in log if entry.startswith("ASK: ")]
+                self.assertEqual(len(asks), 2)
+                question = asks[1]
+                self.assertIn("remove the installed Messenger", question)
+                self.assertIn(
+                    "signs you out of Messenger and clears its settings", question
+                )
+                self.assertIn("cannot go in while it is there", question)
+                installs = [
+                    i
+                    for i, command in enumerate(commands)
+                    if command.startswith("Q: install")
+                ]
+                self.assertEqual(len(installs), 2)
+                removals = [
+                    i
+                    for i, command in enumerate(commands)
+                    if "uninstall" in command
+                ]
+                self.assertEqual(len(removals), 1)
+                self.assertIn(
+                    "uninstall com.facebook.orca", commands[removals[0]]
+                )
+                self.assertLess(installs[0], removals[0])
+                self.assertLess(removals[0], installs[1])
+                self.assertIn(" -r ", commands[installs[0]])
+                self.assertNotIn(" -r ", commands[installs[1]])
+
+    def test_the_refused_install_never_removes_a_genuine_or_unreadable_copy(
+        self,
+    ) -> None:
+        cases = (
+            ("known", "other", "genuine Facebook-signed copy"),
+            ("unreadable", "known", "could not identify"),
+        )
+        for installed, client, expected in cases:
+            with self.subTest(installed=installed):
+                outcome, log, commands = self.run_phase5(
+                    do_install=True,
+                    installed=installed,
+                    client=client,
+                    install_kinds=("fail-sig",),
+                )
+                self.assertTrue(outcome.startswith("threw"), outcome)
+                self.assertIn(expected, outcome)
+                self.assertEqual(
+                    sum(1 for entry in log if entry.startswith("ASK: ")), 1
+                )
+                self.assertFalse(
+                    any("uninstall" in command for command in commands)
+                )
+
+    def test_declining_the_removal_keeps_the_copy_and_marks_the_step(self) -> None:
+        outcome, log, commands = self.run_phase5(
+            do_install=True,
+            remove_old=False,
+            installed="other",
+            install_kinds=("fail-sig",),
+        )
+        self.assertEqual(outcome, "ok")
+        self.assertEqual(sum(1 for entry in log if entry.startswith("ASK: ")), 2)
+        self.assertEqual(
+            sum(1 for command in commands if command.startswith("Q: install")), 1
+        )
+        self.assertFalse(any("uninstall" in command for command in commands))
+        joined = " ".join(log)
+        self.assertIn("left as it is, with the patch applied", joined)
+        self.assertIn(
+            "Play Store cannot install the genuine Messenger over it", joined
+        )
+        self.assertIn("STEP: 5/install=skipped", log)
 
     def test_the_revert_puts_the_app_verifier_state_back(self) -> None:
         path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"

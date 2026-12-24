@@ -105,7 +105,11 @@ itself, so the rewrites are only needed for that first setup.
    want to install Facebook Messenger.  This is because an app on the Portal uses the same-named
    permission as Messenger does and that breaks installing Messenger.  So we add Messenger's cert
    to that app's previous certs so that Messenger install is allowed.  You don't have to install
-   Messenger, but I give the option since the fix gets applied regardless. The Portal will reboot 
+   Messenger, but I give the option since the fix gets applied regardless.  If the Portal still
+   has an old patched copy of Messenger on it, Android won't put the genuine one over it, so the
+   script asks whether to remove that copy first: removing it signs you out of Messenger and
+   clears its settings, and saying no leaves the copy as it is and tells you the Play Store can't
+   install the genuine Messenger over it. The Portal will reboot 
    a few times in order to get the exploit to work, so its screen will go dark and come back. 
    That's expected behavior and is nothing to worry about.  It may reboot many times. Just watch 
    the script output for errors.

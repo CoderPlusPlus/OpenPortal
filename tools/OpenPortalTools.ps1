@@ -1049,10 +1049,20 @@ function Start-SetupScreen {
     }
 }
 
+# How often a beat goes out, and how old a beat may get before it is killed. The period
+# keeps the beats inside the screen's fifteen-second silence; the age limit is far longer,
+# so a slow beat still lands, and beats that never finish cannot pile up.
+$script:SetupScreenBeatPeriodMs = 5000
+$script:SetupScreenBeatMaxAgeMs = 30000
+# The property the beat stamps; the screen watches it for changes on a thread of its own.
+$script:SetupScreenBeatProperty = "debug.portal.beat"
+
 # Keeps the checklist alive while a run is in progress: a beat now, then one every five
-# seconds, sent from inside this process so a killed launcher leaves nothing behind.
-# Does nothing when the screen is not showing the checklist; trouble is reported and
-# the run goes on.
+# seconds, stamped from inside this process so a killed launcher leaves nothing behind. Each
+# beat goes out on its own schedule, so a slow one delays nothing; one still going when it
+# is too old is killed so the beats cannot pile up, and a stop kills every one still
+# running. Does nothing when the screen is not showing the checklist; trouble is reported
+# and the run goes on.
 function Start-SetupScreenHeartbeat {
     if (-not $script:SetupScreenLive) { return }
     if ($script:SetupScreenHeartbeat) { return }
@@ -1062,14 +1072,45 @@ function Start-SetupScreenHeartbeat {
         $beater = [powershell]::Create()
         $script:SetupScreenHeartbeat = $beater
         $null = $beater.AddScript({
-            param($AdbPath, $DeviceArgs, $Package)
-            while ($true) {
-                try {
-                    & $AdbPath @DeviceArgs shell "am broadcast -a $Package.BEAT -n $Package/.BeatReceiver" 2>&1 | Out-Null
-                } catch { }
-                Start-Sleep -Seconds 5
+            param($AdbPath, $DeviceArgs, $Property, $PeriodMs, $MaxAgeMs)
+            $info = New-Object System.Diagnostics.ProcessStartInfo
+            $info.FileName = $AdbPath
+            $info.UseShellExecute = $false
+            $info.CreateNoWindow = $true
+            $info.RedirectStandardOutput = $true
+            $info.RedirectStandardError = $true
+            $running = New-Object System.Collections.ArrayList
+            try {
+                while ($true) {
+                    try {
+                        # Every beat carries a new value; the screen treats a change in the
+                        # property as the computer being alive.
+                        $info.Arguments = (@($DeviceArgs) -join ' ') + " shell `"setprop $Property $([DateTime]::UtcNow.Ticks)`""
+                        $beat = New-Object System.Diagnostics.Process
+                        $beat.StartInfo = $info
+                        $null = $beat.Start()
+                        $null = $running.Add([pscustomobject]@{ Beat = $beat; Age = [System.Diagnostics.Stopwatch]::StartNew() })
+                        # A beat whose output is never read blocks once the pipe fills
+                        # (about 4 KB), so the text is read and thrown away.
+                        $beat.BeginOutputReadLine()
+                        $beat.BeginErrorReadLine()
+                    } catch { }
+                    foreach ($live in @($running)) {
+                        if ($live.Beat.HasExited -or $live.Age.ElapsedMilliseconds -ge $MaxAgeMs) {
+                            try { if (-not $live.Beat.HasExited) { $live.Beat.Kill() } } catch { }
+                            try { $live.Beat.Dispose() } catch { }
+                            $null = $running.Remove($live)
+                        }
+                    }
+                    Start-Sleep -Milliseconds $PeriodMs
+                }
+            } finally {
+                foreach ($live in @($running)) {
+                    try { if (-not $live.Beat.HasExited) { $live.Beat.Kill() } } catch { }
+                    try { $live.Beat.Dispose() } catch { }
+                }
             }
-        }).AddArgument($adb).AddArgument(@(Get-DeviceArgs)).AddArgument($script:SetupScreenPackage)
+        }).AddArgument($adb).AddArgument(@(Get-DeviceArgs)).AddArgument($script:SetupScreenBeatProperty).AddArgument($script:SetupScreenBeatPeriodMs).AddArgument($script:SetupScreenBeatMaxAgeMs)
         $null = $beater.BeginInvoke()
     } catch {
         Stop-SetupScreenHeartbeat

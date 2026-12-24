@@ -8,6 +8,7 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
+import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Rect;
@@ -171,9 +172,8 @@ public final class SetupActivity extends Activity {
     // Uptime marks: when this screen came up, and when the computer last said anything.
     private long screenUpAt;
     private long lastMessageAt;
-    // When the computer last beat, written by BeatReceiver and read here; both are on this
-    // process's main thread, so the mark needs no locking.
-    private static long beatAt;
+    // When the computer last beat, written by the beat reader's own thread and read here.
+    private static volatile long beatAt;
     private final Handler slowRestartHandler = new Handler(Looper.getMainLooper());
     private final Runnable slowRestart = new Runnable() {
         @Override
@@ -904,7 +904,7 @@ public final class SetupActivity extends Activity {
         LinearLayout.LayoutParams headerMarkParams = new LinearLayout.LayoutParams(
                 dp(28), dp(28));
         headerMarkParams.rightMargin = dp(20);
-        header.addView(createMark(state, 22), headerMarkParams);
+        header.addView(createMark(state, 22, false), headerMarkParams);
 
         TextView title = new TextView(this);
         title.setText(group.title);
@@ -937,7 +937,7 @@ public final class SetupActivity extends Activity {
         LinearLayout.LayoutParams markParams = new LinearLayout.LayoutParams(
                 dp(24), dp(24));
         markParams.rightMargin = dp(16);
-        row.addView(createMark(item.state, 18), markParams);
+        row.addView(createMark(item.state, 18, item.children.isEmpty()), markParams);
 
         TextView text = new TextView(this);
         text.setText(item.text);
@@ -960,13 +960,18 @@ public final class SetupActivity extends Activity {
         return row;
     }
 
-    private View createMark(int state, int textSizeSp) {
-        if (state == STATE_ACTIVE) {
+    // The mark for a row: only the step that is working gets a spinner; the phase and
+    // category rows above it get three dots that brighten in turn.
+    private View createMark(int state, int textSizeSp, boolean working) {
+        if (state == STATE_ACTIVE && working) {
             ProgressBar spinner = new ProgressBar(
                     this, null, android.R.attr.progressBarStyleSmall);
             spinner.setIndeterminate(true);
             spinner.setIndeterminateTintList(ColorStateList.valueOf(COLOR_MARK_ACTIVE));
             return spinner;
+        }
+        if (state == STATE_ACTIVE) {
+            return new WaitingDots(this);
         }
         TextView mark = new TextView(this);
         mark.setText(markText(state));
@@ -975,6 +980,46 @@ public final class SetupActivity extends Activity {
         mark.setIncludeFontPadding(false);
         mark.setGravity(Gravity.CENTER);
         return mark;
+    }
+
+    // The waiting mark for a phase or category row: three dots that brighten in turn.
+    private static final class WaitingDots extends View {
+        private static final int COUNT = 3;
+        private static final float RADIUS_DP = 2f;
+        private static final float GAP_DP = 7f;
+        private static final float STEP = 0.18f;
+        private static final long CYCLE_MS = 1500L;
+
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final float radius;
+        private final float gap;
+        private final long startedAt;
+
+        WaitingDots(Context context) {
+            super(context);
+            paint.setColor(COLOR_MARK_ACTIVE);
+            radius = RADIUS_DP * getResources().getDisplayMetrics().density;
+            gap = GAP_DP * getResources().getDisplayMetrics().density;
+            startedAt = SystemClock.uptimeMillis();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float centreY = getHeight() / 2f;
+            float firstX = getWidth() / 2f - gap;
+            long elapsed = SystemClock.uptimeMillis() - startedAt;
+            for (int i = 0; i < COUNT; i++) {
+                float phase = elapsed % CYCLE_MS / (float) CYCLE_MS - i * STEP;
+                if (phase < 0) {
+                    phase += 1f;
+                }
+                float bright = (1f - (float) Math.cos(2 * Math.PI * phase)) / 2f;
+                paint.setAlpha(Math.round(60 + 195 * bright));
+                canvas.drawCircle(firstX + i * gap, centreY, radius, paint);
+            }
+            paint.setAlpha(255);
+            postInvalidateOnAnimation();
+        }
     }
 
     private static String markText(int state) {
