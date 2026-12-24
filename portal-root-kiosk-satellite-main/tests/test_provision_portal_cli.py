@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import io
+import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -17,14 +21,20 @@ sys.path.insert(0, str(ROOT / "tools"))
 from provision_portal import (  # noqa: E402
     ADB_AUTH_TIMEOUT_BACKUP_REMOTE,
     ADB_ENABLED_SETTING,
+    ADB_FRAMEWORK_BOOT_INSTALLED_REMOTE,
+    COREPATTERN_ARMED_MARKER,
     KIOSK_RELEASE_DOWNLOAD_PREFIX,
     REMOTE_WIPE_COMPONENTS,
+    SCREEN_COUNTDOWN_SECONDS,
+    SCREEN_STEPS,
+    WIRELESS_ADB_INSTALLED_REMOTE,
     PortalProvisioner,
     ProvisionError,
     android_build_environment,
     build,
     bundled_simpleperf_path,
     is_tcp_serial,
+    main,
     parse_args,
 )
 from meta_debloat_components import (  # noqa: E402
@@ -81,6 +91,41 @@ class SerialTransportTest(unittest.TestCase):
                     ],
                     commands,
                 )
+
+    def test_connect_restarts_a_stuck_adb_server_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "818PGA02P1200D15", 1, pathlib.Path(temporary)
+            )
+            clock = [0.0]
+            commands: list[list[str]] = []
+
+            def fake_run(args, timeout=None, check=False):
+                commands.append(list(args))
+                if args[-1] in ("kill-server", "start-server"):
+                    return subprocess.CompletedProcess(args, 0, stdout="")
+                if clock[0] < 120:
+                    return subprocess.CompletedProcess(args, 1, stdout="")
+                return subprocess.CompletedProcess(args, 0, stdout="1\n")
+
+            def fake_sleep(seconds: float) -> None:
+                clock[0] += seconds
+
+            with mock.patch.object(
+                PortalProvisioner, "run", side_effect=fake_run
+            ), mock.patch(
+                "time.monotonic", side_effect=lambda: clock[0]
+            ), mock.patch("time.sleep", side_effect=fake_sleep):
+                provisioner.connect(wait_seconds=300)
+
+        resets = [
+            command for command in commands if command[-1] == "kill-server"
+        ]
+        self.assertEqual(len(resets), 1, commands)
+        self.assertLess(
+            commands.index(["adb", "kill-server"]),
+            commands.index(["adb", "start-server"]),
+        )
 
 
 class TcpSerialTest(unittest.TestCase):
@@ -200,6 +245,476 @@ class PersistentWirelessAdbCliTest(unittest.TestCase):
                 framework.adb_framework_boot_persistence_requested()
             )
             self.assertTrue(framework.privileged_requested())
+
+    def test_only_the_runs_with_later_work_keep_the_bootstrap_split(self) -> None:
+        cases = (
+            {"persistent_wireless_adb": True},
+            {},
+        )
+        for options in cases:
+            with self.subTest(options=options):
+                with tempfile.TemporaryDirectory() as temporary:
+                    provisioner = PortalProvisioner(
+                        "192.0.2.1:5555",
+                        1,
+                        pathlib.Path(temporary),
+                        **options,
+                    )
+                    self.assertFalse(
+                        provisioner.later_bootstrap_action_requested()
+                    )
+        for options in (
+            {"audio": True},
+            {"device_owner": True},
+            {"disable_updates": True},
+            {"remove_meta_accounts": True},
+            {"debloat": True},
+            {"block_remote_wipe": True},
+            {"optimize_presence": True},
+            {"presence_fps_cap": 15},
+            {"ota_prep": True},
+            {"permission_grants": True},
+        ):
+            with self.subTest(options=options):
+                with tempfile.TemporaryDirectory() as temporary:
+                    provisioner = PortalProvisioner(
+                        "192.0.2.1:5555",
+                        1,
+                        pathlib.Path(temporary),
+                        **options,
+                    )
+                    self.assertTrue(
+                        provisioner.later_bootstrap_action_requested()
+                    )
+
+    def test_the_wireless_only_half_counts_as_part_of_the_bootstrap_split(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                wireless_adb_only=True,
+            )
+            self.assertTrue(provisioner.later_bootstrap_action_requested())
+
+    def test_a_fresh_phase_1_run_does_its_own_bootstrap_in_one_cycle(self) -> None:
+        boot_before = "11111111-1111-1111-1111-111111111111"
+        boot_after = "22222222-2222-2222-2222-222222222222"
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "818PGA02P1200D15",
+                1,
+                pathlib.Path(temporary),
+                persistent_wireless_adb=True,
+                screen_package="dev.portal.setupscreen",
+            )
+            target = next(
+                target
+                for target in TARGETS
+                if target.key == "portal-plus-aloha-1041552900018050"
+            )
+            boot_ids = [boot_before, boot_after, boot_after]
+            output = io.StringIO()
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments[:3] == [
+                    "shell",
+                    "cat",
+                    "/proc/sys/kernel/random/boot_id",
+                ]:
+                    return subprocess.CompletedProcess(
+                        arguments, 0, boot_ids.pop(0) + "\n"
+                    )
+                if arguments[1:3] == ["test", "-f"]:
+                    return subprocess.CompletedProcess(arguments, 1, "")
+                return subprocess.CompletedProcess(arguments, 0, "")
+
+            def install_payload() -> None:
+                provisioner.uid1000_runtime_apk_remote = (
+                    "/data/app/dev.portal.uid1000runtime-1/base.apk"
+                )
+                provisioner.uid1000_runtime_library_remote = (
+                    "/data/app/dev.portal.uid1000runtime-1/lib/arm64/"
+                    "libportal_uid1000_watch.so"
+                )
+                provisioner.uid1000_runtime_package_installed = True
+
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(provisioner, "stage"),
+                mock.patch("provision_portal.build"),
+                mock.patch.object(
+                    provisioner, "install_corepattern_runner"
+                ) as runner,
+                mock.patch.object(
+                    provisioner,
+                    "wait_corepattern_helper",
+                    return_value=(True, "ok"),
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "install_uid1000_runtime_payload",
+                    side_effect=install_payload,
+                ) as install,
+                mock.patch.object(provisioner, "prepare_camera_light_install"),
+                mock.patch.object(
+                    provisioner, "disable_adb_authorization_timeout"
+                ),
+                mock.patch.object(provisioner, "verify_requested_state"),
+                mock.patch.object(provisioner, "write_state"),
+                mock.patch.object(
+                    provisioner, "reboot_device"
+                ) as reboot_device,
+                mock.patch.object(
+                    provisioner,
+                    "connect_after_reboot",
+                    return_value=boot_after,
+                ),
+                mock.patch.object(provisioner, "push_text_atomic") as push,
+                mock.patch("provision_portal.PortalProvisioner") as nested,
+                mock.patch.dict(os.environ),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                os.environ.pop("PORTAL_SKIP_CLEAN_BOOT", None)
+                provisioner.target = target
+                provisioner.provision()
+
+            nested.assert_not_called()
+            self.assertEqual(reboot_device.call_count, 3)
+            install.assert_called_once_with()
+            names, lines = runner.call_args.args
+            self.assertEqual(names, ["persistent_wireless_adb"])
+            self.assertIn(
+                "runcon u:r:init:s0 /system/bin/setprop "
+                "persist.adb.tcp.port 5555",
+                lines,
+            )
+            self.assertIn("/data/local/tmp/portal-adb-boot property", lines)
+            self.assertTrue(
+                any("portal-adb-boot hook" in line for line in lines), lines
+            )
+            remotes = [call.args[1] for call in push.call_args_list]
+            self.assertIn(WIRELESS_ADB_INSTALLED_REMOTE, remotes)
+            self.assertIn(ADB_FRAMEWORK_BOOT_INSTALLED_REMOTE, remotes)
+            self.assertEqual(
+                provisioner.clean_boot_countdown_reason(),
+                "Loading the exploit. The Portal will restart three times.",
+            )
+
+    def test_a_followup_run_still_spawns_both_bootstraps(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "818PGA02P1200D15",
+                1,
+                pathlib.Path(temporary),
+                persistent_wireless_adb=True,
+                audio=True,
+                skip_build=True,
+                screen_package="dev.portal.setupscreen",
+            )
+            target = next(
+                target
+                for target in TARGETS
+                if target.key == "portal-tv-ripley-2041515800015050"
+            )
+            output = io.StringIO()
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments[1:4] == ["getprop", "persist.adb.tcp.port"]:
+                    return subprocess.CompletedProcess(arguments, 0, "5555\n")
+                if arguments[1:3] == ["test", "-f"]:
+                    return subprocess.CompletedProcess(arguments, 1, "")
+                return subprocess.CompletedProcess(arguments, 0, "")
+
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(
+                    provisioner,
+                    "adb_framework_boot_preflight",
+                    side_effect=[False, True],
+                ),
+                mock.patch.object(
+                    provisioner, "audio_preflight", return_value=True
+                ),
+                mock.patch.object(
+                    provisioner, "disable_adb_authorization_timeout"
+                ),
+                mock.patch.object(provisioner, "verify_across_two_reboots"),
+                mock.patch.object(provisioner, "write_state"),
+                mock.patch("provision_portal.PortalProvisioner") as nested,
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.target = target
+                provisioner.provision()
+
+            self.assertEqual(
+                [
+                    call.kwargs.get("wireless_adb_only")
+                    for call in nested.call_args_list
+                ],
+                [True, None],
+            )
+            self.assertEqual(
+                [
+                    call.kwargs.get("adb_framework_only")
+                    for call in nested.call_args_list
+                ],
+                [None, True],
+            )
+
+    def test_a_permission_grants_run_still_spawns_the_framework_bootstrap(
+        self,
+    ) -> None:
+        boot_before = "11111111-1111-1111-1111-111111111111"
+        boot_after = "22222222-2222-2222-2222-222222222222"
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "818PGA02P1200D15",
+                1,
+                pathlib.Path(temporary),
+                persistent_wireless_adb=True,
+                permission_grants=True,
+                skip_build=True,
+                screen_package="dev.portal.setupscreen",
+            )
+            target = next(
+                target
+                for target in TARGETS
+                if target.key == "portal-plus-aloha-1041552900018050"
+            )
+            boot_ids = [boot_before, boot_after]
+            output = io.StringIO()
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments[:3] == [
+                    "shell",
+                    "cat",
+                    "/proc/sys/kernel/random/boot_id",
+                ]:
+                    return subprocess.CompletedProcess(
+                        arguments, 0, boot_ids.pop(0) + "\n"
+                    )
+                if arguments[1:3] == ["test", "-f"]:
+                    return subprocess.CompletedProcess(arguments, 1, "")
+                return subprocess.CompletedProcess(arguments, 0, "")
+
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(provisioner, "stage"),
+                mock.patch.object(
+                    provisioner,
+                    "adb_framework_boot_preflight",
+                    side_effect=[False, True],
+                ),
+                mock.patch.object(provisioner, "install_corepattern_runner"),
+                mock.patch.object(
+                    provisioner,
+                    "wait_corepattern_helper",
+                    return_value=(True, "ok"),
+                ),
+                mock.patch.object(
+                    provisioner, "disable_adb_authorization_timeout"
+                ),
+                mock.patch.object(provisioner, "write_state"),
+                mock.patch.object(provisioner, "reboot_device"),
+                mock.patch.object(
+                    provisioner,
+                    "connect_after_reboot",
+                    return_value=boot_after,
+                ),
+                mock.patch("provision_portal.PortalProvisioner") as nested,
+                mock.patch.dict(os.environ),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                os.environ.pop("PORTAL_SKIP_CLEAN_BOOT", None)
+                provisioner.target = target
+                provisioner.provision()
+
+            self.assertEqual(len(nested.call_args_list), 1)
+            self.assertTrue(
+                nested.call_args_list[0].kwargs.get("adb_framework_only")
+            )
+            self.assertIsNone(
+                nested.call_args_list[0].kwargs.get("wireless_adb_only")
+            )
+            self.assertTrue(provisioner.adb_framework_boot_configured)
+
+    def test_a_ghostlock_phase_1_run_sets_all_bootstrap_environment_in_one_pass(
+        self,
+    ) -> None:
+        boot_before = "33333333-3333-3333-3333-333333333333"
+        boot_after = "44444444-4444-4444-4444-444444444444"
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                persistent_wireless_adb=True,
+                skip_build=True,
+                screen_package="dev.portal.setupscreen",
+            )
+            target = next(
+                target
+                for target in TARGETS
+                if target.key == "portal-10-omni-3051355900018050"
+            )
+            boot_ids = [boot_before, boot_after]
+            output = io.StringIO()
+            exploit_commands: list[list[str]] = []
+
+            class FakeProcess:
+                def __init__(
+                    self, arguments, stdout=None, stderr=None, bufsize=0
+                ):
+                    exploit_commands.append(list(arguments))
+                    self.stdout = tempfile.TemporaryFile()
+                    for marker in (
+                        "wireless ADB persistence install ok=1",
+                        "UID1000 ADB framework boot config ok=1",
+                        "UID1000 camera LED helper install ok=1",
+                        "Battery ART boot hook ok=1",
+                    ):
+                        self.stdout.write((marker + "\n").encode())
+                    self.stdout.flush()
+                    self.stdout.seek(0)
+
+                def poll(self):
+                    return 0
+
+                def terminate(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def kill(self):
+                    pass
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments[:3] == [
+                    "shell",
+                    "cat",
+                    "/proc/sys/kernel/random/boot_id",
+                ]:
+                    return subprocess.CompletedProcess(
+                        arguments, 0, boot_ids.pop(0) + "\n"
+                    )
+                if arguments[1:2] == ["test"]:
+                    return subprocess.CompletedProcess(arguments, 1, "")
+                return subprocess.CompletedProcess(arguments, 0, "")
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(provisioner, "connect"))
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "verify_target", return_value=target
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "adb_run", side_effect=adb_run
+                    )
+                )
+                stack.enter_context(mock.patch.object(provisioner, "stage"))
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "kaslr_base", return_value=0x1000
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "memstart", return_value=0x2000
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "validate_uid1000_payload"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "prepare_camera_light_install"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "prepare_exploit_sentinel"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "uninstall_exploit_sentinel"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "disable_adb_authorization_timeout"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "verify_requested_state"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(provisioner, "write_state")
+                )
+                stack.enter_context(
+                    mock.patch.object(provisioner, "reboot_device")
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner,
+                        "connect_after_reboot",
+                        return_value=boot_after,
+                    )
+                )
+                push = stack.enter_context(
+                    mock.patch.object(provisioner, "push_text_atomic")
+                )
+                stack.enter_context(
+                    mock.patch(
+                        "provision_portal.subprocess.Popen", FakeProcess
+                    )
+                )
+                nested = stack.enter_context(
+                    mock.patch("provision_portal.PortalProvisioner")
+                )
+                stack.enter_context(mock.patch.dict(os.environ))
+                stack.enter_context(
+                    mock.patch("provision_portal.time.sleep")
+                )
+                stack.enter_context(mock.patch.object(sys, "stdout", output))
+                os.environ.pop("PORTAL_SKIP_CLEAN_BOOT", None)
+                provisioner.target = target
+                provisioner.provision()
+
+            nested.assert_not_called()
+            self.assertEqual(len(exploit_commands), 1)
+            exploit = exploit_commands[0][-1]
+            self.assertIn("GHOSTLOCK_ENABLE_WIRELESS_ADB=1", exploit)
+            self.assertIn("GHOSTLOCK_UID1000_WIRELESS_ADB=1", exploit)
+            self.assertIn("GHOSTLOCK_UID1000_ADB_FRAMEWORK=1", exploit)
+            remotes = [call.args[1] for call in push.call_args_list]
+            self.assertIn(WIRELESS_ADB_INSTALLED_REMOTE, remotes)
+            self.assertIn(ADB_FRAMEWORK_BOOT_INSTALLED_REMOTE, remotes)
 
 
 class SystemThemeControlCliTest(unittest.TestCase):
@@ -1403,6 +1918,3554 @@ class KioskSatelliteInstallCliTest(unittest.TestCase):
                 self.assertTrue(
                     provisioner.package_verifier_before_install_disabled
                 )
+
+
+class CorepatternRouteCliTest(unittest.TestCase):
+    @staticmethod
+    def aloha_target():
+        return next(
+            target
+            for target in TARGETS
+            if target.key == "portal-plus-aloha-1041552900018050"
+        )
+
+    def test_unported_actions_are_refused_for_corepattern_targets(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary), audio=True
+            )
+            provisioner.target = self.aloha_target()
+            self.assertEqual(
+                provisioner.corepattern_unsupported_actions(), ["audio"]
+            )
+            with self.assertRaisesRegex(
+                ProvisionError,
+                "not supported on the corepattern root route yet: audio",
+            ):
+                provisioner.ensure_route_actions_supported()
+
+    def test_permission_grants_is_allowed_and_ghostlock_is_unaffected(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            grants = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+            )
+            grants.target = self.aloha_target()
+            self.assertTrue(grants.privileged_requested())
+            self.assertEqual(grants.corepattern_unsupported_actions(), [])
+            grants.ensure_route_actions_supported()
+
+            ghostlock = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary), audio=True
+            )
+            ghostlock.target = next(
+                target
+                for target in TARGETS
+                if target.key == "portal-go-terry-5051355900018050"
+            )
+            self.assertEqual(ghostlock.corepattern_unsupported_actions(), [])
+            ghostlock.ensure_route_actions_supported()
+
+    def test_persistent_wireless_adb_is_supported_on_the_corepattern_route(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            wireless = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                directory,
+                persistent_wireless_adb=True,
+            )
+            wireless.target = self.aloha_target()
+            self.assertTrue(wireless.privileged_requested())
+            self.assertEqual(wireless.corepattern_unsupported_actions(), [])
+            wireless.ensure_route_actions_supported()
+            for options in (
+                {"wireless_adb_only": True},
+                {"adb_framework_only": True},
+            ):
+                with self.subTest(options=options):
+                    phase = PortalProvisioner(
+                        "192.0.2.1:5555", 1, directory, **options
+                    )
+                    phase.target = self.aloha_target()
+                    self.assertEqual(phase.corepattern_unsupported_actions(), [])
+
+    def test_recover_refuses_unported_state_actions_before_cleanup(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary), recover=True
+            )
+            provisioner.target = self.aloha_target()
+            with (
+                mock.patch.object(
+                    provisioner,
+                    "read_state",
+                    return_value={
+                        "schema": 1,
+                        "status": "pending",
+                        "actions": {"audio": True},
+                    },
+                ),
+                mock.patch.object(provisioner, "adb_run") as adb_run,
+            ):
+                with self.assertRaisesRegex(
+                    ProvisionError,
+                    "not supported on the corepattern root route yet: audio",
+                ):
+                    provisioner.recover_actions()
+            adb_run.assert_not_called()
+
+    def test_recover_resumes_a_pending_permission_grants_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary), recover=True
+            )
+            provisioner.target = self.aloha_target()
+            with (
+                mock.patch.object(
+                    provisioner,
+                    "read_state",
+                    return_value={
+                        "schema": 1,
+                        "status": "pending",
+                        "actions": {"permission_grants": True},
+                    },
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess([], 0, ""),
+                ) as adb_run,
+            ):
+                self.assertTrue(provisioner.recover_actions())
+            self.assertTrue(provisioner.permission_grants)
+            self.assertEqual(adb_run.call_count, 1)
+
+    def test_ota_prep_flag_parses_and_requests_the_action(self) -> None:
+        with mock.patch.object(
+            sys,
+            "argv",
+            ["provision_portal.py", "--ota-prep"],
+        ):
+            arguments = parse_args()
+
+        self.assertTrue(arguments.ota_prep)
+        self.assertFalse(arguments.audio)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                ota_prep=True,
+            )
+            self.assertEqual(
+                provisioner.requested_actions(), {"ota_prep": True}
+            )
+            self.assertTrue(provisioner.privileged_requested())
+
+    def test_ota_prep_is_refused_on_the_ghostlock_route(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            corepattern = PortalProvisioner(
+                "192.0.2.1:5555", 1, directory, ota_prep=True
+            )
+            corepattern.target = self.aloha_target()
+            self.assertEqual(corepattern.ghostlock_unsupported_actions(), [])
+            corepattern.ensure_route_actions_supported()
+
+            ghostlock = PortalProvisioner(
+                "192.0.2.1:5555", 1, directory, ota_prep=True
+            )
+            ghostlock.target = next(
+                target
+                for target in TARGETS
+                if target.key == "portal-go-terry-5051355900018050"
+            )
+            self.assertEqual(
+                ghostlock.ghostlock_unsupported_actions(), ["ota_prep"]
+            )
+            with self.assertRaisesRegex(
+                ProvisionError,
+                "not supported on the GhostLock root route: ota_prep",
+            ):
+                ghostlock.ensure_route_actions_supported()
+
+    def test_recover_resumes_a_pending_ota_prep_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary), recover=True
+            )
+            provisioner.target = self.aloha_target()
+            with (
+                mock.patch.object(
+                    provisioner,
+                    "read_state",
+                    return_value={
+                        "schema": 1,
+                        "status": "pending",
+                        "actions": {"ota_prep": True},
+                    },
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess([], 0, ""),
+                ) as adb_run,
+            ):
+                self.assertTrue(provisioner.recover_actions())
+            self.assertTrue(provisioner.ota_prep)
+            self.assertEqual(adb_run.call_count, 1)
+
+    def test_corepattern_artifacts_are_hashed_for_the_state_manifest(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            build_dir = directory / "build"
+            build_dir.mkdir()
+            names = (
+                "portal-exploit",
+                "portal-packages",
+                "portal-adb-boot",
+                "ota-flip",
+                "ue-flip",
+            )
+            files = {}
+            for name in names:
+                path = build_dir / name
+                path.write_bytes(("content-" + name).encode())
+                files[name] = path
+            provisioner = PortalProvisioner("192.0.2.1:5555", 1, directory)
+            provisioner.target = self.aloha_target()
+            with (
+                mock.patch(
+                    "provision_portal.COREPATTERN_EXPLOIT_LOCAL",
+                    files["portal-exploit"],
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_PACKAGES_LOCAL",
+                    files["portal-packages"],
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_ADB_BOOT_LOCAL",
+                    files["portal-adb-boot"],
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_OTA_FLIP_LOCAL",
+                    files["ota-flip"],
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_UE_FLIP_LOCAL",
+                    files["ue-flip"],
+                ),
+            ):
+                hashes = provisioner.selected_artifact_hashes()
+
+        for name in names:
+            self.assertEqual(
+                hashes[str(files[name])],
+                hashlib.sha256(("content-" + name).encode()).hexdigest(),
+            )
+
+    def test_provision_refuses_before_building_or_touching_the_device(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary), audio=True
+            )
+            target = self.aloha_target()
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(provisioner, "adb_run") as adb_run,
+                mock.patch(
+                    "provision_portal.android_build_environment"
+                ) as build_environment,
+                mock.patch.object(provisioner, "reboot") as reboot,
+            ):
+                provisioner.target = target
+                with self.assertRaisesRegex(ProvisionError, "audio"):
+                    provisioner.provision()
+            build_environment.assert_not_called()
+            adb_run.assert_not_called()
+            reboot.assert_not_called()
+
+    def test_dry_run_reports_the_corepattern_route_and_missing_artifacts(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            exploit = directory / "missing-portal-exploit"
+            packages = directory / "missing-portal-packages"
+            adb_boot = directory / "missing-portal-adb-boot"
+            ota_flip = directory / "missing-ota-flip"
+            ue_flip = directory / "missing-ue-flip"
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                directory,
+                permission_grants=True,
+            )
+            provisioner.target = self.aloha_target()
+            output = io.StringIO()
+            with (
+                mock.patch(
+                    "provision_portal.COREPATTERN_EXPLOIT_LOCAL", exploit
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_PACKAGES_LOCAL", packages
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_ADB_BOOT_LOCAL", adb_boot
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_OTA_FLIP_LOCAL", ota_flip
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_UE_FLIP_LOCAL", ue_flip
+                ),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.dry_run_report({})
+
+        report = json.loads(output.getvalue().strip().removeprefix("DRY_RUN "))
+        self.assertEqual(report["root_route"], "corepattern")
+        self.assertEqual(report["unsupported_route_actions"], [])
+        self.assertTrue(report["requires_exploit"])
+        self.assertEqual(
+            report["build_outputs"],
+            {
+                str(exploit): False,
+                str(packages): False,
+                str(adb_boot): False,
+                str(ota_flip): False,
+                str(ue_flip): False,
+            },
+        )
+
+    def test_build_requires_the_corepattern_artifacts_without_make(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            exploit = directory / "portal-exploit"
+            packages = directory / "portal-packages"
+            adb_boot = directory / "portal-adb-boot"
+            ota_flip = directory / "ota-flip"
+            ue_flip = directory / "ue-flip"
+            target = self.aloha_target()
+            with (
+                mock.patch(
+                    "provision_portal.COREPATTERN_EXPLOIT_LOCAL", exploit
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_PACKAGES_LOCAL", packages
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_ADB_BOOT_LOCAL", adb_boot
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_OTA_FLIP_LOCAL", ota_flip
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_UE_FLIP_LOCAL", ue_flip
+                ),
+                mock.patch("provision_portal.subprocess.run") as run,
+                mock.patch(
+                    "provision_portal.android_build_environment"
+                ) as environment,
+            ):
+                with self.assertRaisesRegex(
+                    ProvisionError, "missing build output"
+                ):
+                    build(
+                        target=target,
+                        build_audio=False,
+                        build_account=False,
+                        build_components=False,
+                        build_shizuku=False,
+                        build_presence=False,
+                        build_uid1000=False,
+                        build_sentinel=False,
+                    )
+                exploit.write_bytes(b"exploit")
+                packages.write_bytes(b"packages")
+                adb_boot.write_bytes(b"adb-boot")
+                with self.assertRaisesRegex(
+                    ProvisionError, "missing build output"
+                ):
+                    build(
+                        target=target,
+                        build_audio=False,
+                        build_account=False,
+                        build_components=False,
+                        build_shizuku=False,
+                        build_presence=False,
+                        build_uid1000=False,
+                        build_sentinel=False,
+                    )
+                ota_flip.write_bytes(b"ota-flip")
+                ue_flip.write_bytes(b"ue-flip")
+                build(
+                    target=target,
+                    build_audio=False,
+                    build_account=False,
+                    build_components=False,
+                    build_shizuku=False,
+                    build_presence=False,
+                    build_uid1000=False,
+                    build_sentinel=False,
+                )
+            run.assert_not_called()
+            environment.assert_not_called()
+
+    def test_stage_pushes_the_corepattern_tools(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            exploit = directory / "portal-exploit"
+            packages = directory / "portal-packages"
+            adb_boot = directory / "portal-adb-boot"
+            ota_flip = directory / "ota-flip"
+            ue_flip = directory / "ue-flip"
+            exploit.write_bytes(b"exploit")
+            packages.write_bytes(b"packages")
+            adb_boot.write_bytes(b"adb-boot")
+            ota_flip.write_bytes(b"ota-flip")
+            ue_flip.write_bytes(b"ue-flip")
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, directory
+            )
+            provisioner.target = self.aloha_target()
+            output = io.StringIO()
+            with (
+                mock.patch(
+                    "provision_portal.COREPATTERN_EXPLOIT_LOCAL", exploit
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_PACKAGES_LOCAL", packages
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_ADB_BOOT_LOCAL", adb_boot
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_OTA_FLIP_LOCAL", ota_flip
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_UE_FLIP_LOCAL", ue_flip
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess([], 0, ""),
+                ) as adb_run,
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.stage()
+
+        self.assertIn(
+            "corepattern_adb_boot=/data/local/tmp/portal-adb-boot",
+            output.getvalue(),
+        )
+        self.assertIn(
+            "corepattern_ota_flip=/data/local/tmp/ota-flip",
+            output.getvalue(),
+        )
+        self.assertIn(
+            "corepattern_ue_flip=/data/local/tmp/ue-flip",
+            output.getvalue(),
+        )
+        commands = [call.args[0] for call in adb_run.call_args_list]
+        self.assertEqual(
+            commands,
+            [
+                ["push", str(exploit), "/data/local/tmp/portal-exploit"],
+                ["shell", "chmod", "0755", "/data/local/tmp/portal-exploit"],
+                ["push", str(packages), "/data/local/tmp/portal-packages"],
+                ["shell", "chmod", "0755", "/data/local/tmp/portal-packages"],
+                ["push", str(adb_boot), "/data/local/tmp/portal-adb-boot"],
+                ["shell", "chmod", "0755", "/data/local/tmp/portal-adb-boot"],
+                ["push", str(ota_flip), "/data/local/tmp/ota-flip"],
+                ["shell", "chmod", "0755", "/data/local/tmp/ota-flip"],
+                ["push", str(ue_flip), "/data/local/tmp/ue-flip"],
+                ["shell", "chmod", "0755", "/data/local/tmp/ue-flip"],
+            ],
+        )
+
+    def test_corepattern_runner_script_matches_the_helper_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+            )
+            provisioner.target = self.aloha_target()
+            names, lines = provisioner.corepattern_runner_actions()
+            self.assertEqual(names, ["permission_grants"])
+            self.assertEqual(lines, ["/data/local/tmp/portal-packages apply"])
+            self.assertEqual(
+                provisioner.corepattern_helper_script(names, lines),
+                "#!/system/bin/sh\n"
+                "exec 0</dev/null\n"
+                "exec >>/data/local/tmp/portal-helper.log 2>&1\n"
+                'echo "PORTAL_HELPER_BEGIN uid=$(id -u) '
+                'actions=permission_grants"\n'
+                "/data/local/tmp/portal-packages apply\n"
+                'echo "PORTAL_HELPER_END rc=$?"\n'
+                "sync\n",
+            )
+            provisioner.permission_grants_dump = True
+            names, lines = provisioner.corepattern_runner_actions()
+            self.assertEqual(names, ["permission_grants_dump"])
+            self.assertEqual(
+                lines,
+                [
+                    "cat /data/system/packages.xml > "
+                    "/data/local/tmp/portal-packages.dump"
+                ],
+            )
+            provisioner.permission_grants_dump = False
+            provisioner.permission_grants_restore = True
+            names, lines = provisioner.corepattern_runner_actions()
+            self.assertEqual(names, ["permission_grants_restore"])
+            self.assertEqual(
+                lines, ["/data/local/tmp/portal-packages restore"]
+            )
+            provisioner.permission_grants_restore = False
+            provisioner.permission_grant_host = (
+                "com.facebook.alohaservices.presence"
+            )
+            provisioner.permission_grant_packages = (
+                "com.facebook.alohaservices.presence"
+            )
+            certs = "ab" * 32 + "," + "cd" * 32
+            provisioner.permission_grant_cert = certs
+            names, lines = provisioner.corepattern_runner_actions()
+            self.assertEqual(names, ["permission_grants"])
+            self.assertEqual(
+                lines,
+                [
+                    "export GHOSTLOCK_PERMISSION_GRANT_HOST="
+                    "'com.facebook.alohaservices.presence'",
+                    "export GHOSTLOCK_PERMISSION_GRANT_PACKAGES="
+                    "'com.facebook.alohaservices.presence'",
+                    f"export GHOSTLOCK_PERMISSION_GRANT_CERTS='{certs}'",
+                    "/data/local/tmp/portal-packages apply",
+                ],
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_script(names, lines),
+                "#!/system/bin/sh\n"
+                "exec 0</dev/null\n"
+                "exec >>/data/local/tmp/portal-helper.log 2>&1\n"
+                'echo "PORTAL_HELPER_BEGIN uid=$(id -u) '
+                'actions=permission_grants"\n'
+                "export GHOSTLOCK_PERMISSION_GRANT_HOST="
+                "'com.facebook.alohaservices.presence'\n"
+                "export GHOSTLOCK_PERMISSION_GRANT_PACKAGES="
+                "'com.facebook.alohaservices.presence'\n"
+                f"export GHOSTLOCK_PERMISSION_GRANT_CERTS='{certs}'\n"
+                "/data/local/tmp/portal-packages apply\n"
+                'echo "PORTAL_HELPER_END rc=$?"\n'
+                "sync\n",
+            )
+
+    def test_corepattern_runner_emits_the_wireless_adb_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                persistent_wireless_adb=True,
+            )
+            provisioner.target = self.aloha_target()
+            provisioner.persist_wireless_adb = True
+            provisioner.uid1000_runtime_apk_remote = (
+                "/data/app/dev.portal.uid1000runtime-1/base.apk"
+            )
+            provisioner.uid1000_runtime_library_remote = (
+                "/data/app/dev.portal.uid1000runtime-1/lib/arm64/"
+                "libportal_uid1000_watch.so"
+            )
+            names, lines = provisioner.corepattern_runner_actions()
+            self.assertEqual(names, ["persistent_wireless_adb"])
+            self.assertEqual(
+                lines,
+                [
+                    "runcon u:r:init:s0 /system/bin/setprop "
+                    "persist.adb.tcp.port 5555",
+                    "/data/local/tmp/portal-adb-boot property",
+                    "/data/local/tmp/portal-adb-boot hook "
+                    "/data/local/tmp/portal-uid1000-hook.bin "
+                    "/data/app/dev.portal.uid1000runtime-1/base.apk "
+                    "/data/app/dev.portal.uid1000runtime-1/lib/arm64/"
+                    "libportal_uid1000_watch.so || true",
+                ],
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_script(names, lines),
+                "#!/system/bin/sh\n"
+                "exec 0</dev/null\n"
+                "exec >>/data/local/tmp/portal-helper.log 2>&1\n"
+                'echo "PORTAL_HELPER_BEGIN uid=$(id -u) '
+                'actions=persistent_wireless_adb"\n'
+                "runcon u:r:init:s0 /system/bin/setprop "
+                "persist.adb.tcp.port 5555\n"
+                "/data/local/tmp/portal-adb-boot property\n"
+                "/data/local/tmp/portal-adb-boot hook "
+                "/data/local/tmp/portal-uid1000-hook.bin "
+                "/data/app/dev.portal.uid1000runtime-1/base.apk "
+                "/data/app/dev.portal.uid1000runtime-1/lib/arm64/"
+                "libportal_uid1000_watch.so || true\n"
+                'echo "PORTAL_HELPER_END rc=$?"\n'
+                "sync\n",
+            )
+
+    def test_corepattern_runner_splits_the_wireless_adb_parts(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            apk = "/data/app/dev.portal.uid1000runtime-1/base.apk"
+            library = (
+                "/data/app/dev.portal.uid1000runtime-1/lib/arm64/"
+                "libportal_uid1000_watch.so"
+            )
+            hook_line = (
+                "/data/local/tmp/portal-adb-boot hook "
+                "/data/local/tmp/portal-uid1000-hook.bin "
+                f"{apk} {library} || true"
+            )
+            setprop_line = (
+                "runcon u:r:init:s0 /system/bin/setprop "
+                "persist.adb.tcp.port 5555"
+            )
+
+            framework = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                directory,
+                adb_framework_only=True,
+            )
+            framework.target = self.aloha_target()
+            framework.uid1000_runtime_apk_remote = apk
+            framework.uid1000_runtime_library_remote = library
+            self.assertEqual(
+                framework.corepattern_runner_actions(),
+                (["persistent_wireless_adb"], [hook_line]),
+            )
+            framework.uid1000_runtime_apk_remote = None
+            framework.uid1000_runtime_library_remote = None
+            self.assertEqual(
+                framework.corepattern_runner_actions(),
+                (
+                    ["persistent_wireless_adb"],
+                    [
+                        'echo "WIRELESS_ADB_BOOT_HOOK_SKIPPED '
+                        'reason=runtime-paths-unavailable"'
+                    ],
+                ),
+            )
+
+            wireless = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                directory,
+                wireless_adb_only=True,
+            )
+            wireless.target = self.aloha_target()
+            wireless.persist_wireless_adb = True
+            self.assertEqual(
+                wireless.corepattern_runner_actions(),
+                (
+                    ["persistent_wireless_adb"],
+                    [
+                        setprop_line,
+                        "/data/local/tmp/portal-adb-boot property",
+                    ],
+                ),
+            )
+
+    def test_corepattern_runner_exports_grant_options_only_when_set(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            certs = "ab" * 32 + "," + "cd" * 32
+            presence = "com.facebook.alohaservices.presence"
+
+            def runner(**options: object) -> PortalProvisioner:
+                provisioner = PortalProvisioner(
+                    "192.0.2.1:5555",
+                    1,
+                    directory,
+                    permission_grants=True,
+                    **options,
+                )
+                provisioner.target = self.aloha_target()
+                return provisioner
+
+            apply_line = "/data/local/tmp/portal-packages apply"
+            host_export = (
+                "export GHOSTLOCK_PERMISSION_GRANT_HOST="
+                f"'{presence}'"
+            )
+            packages_export = (
+                "export GHOSTLOCK_PERMISSION_GRANT_PACKAGES="
+                f"'{presence}'"
+            )
+            certs_export = f"export GHOSTLOCK_PERMISSION_GRANT_CERTS='{certs}'"
+
+            self.assertEqual(
+                runner().corepattern_runner_actions()[1], [apply_line]
+            )
+            self.assertEqual(
+                runner(permission_grant_host=presence)
+                .corepattern_runner_actions()[1],
+                [host_export, apply_line],
+            )
+            self.assertEqual(
+                runner(permission_grant_packages=presence)
+                .corepattern_runner_actions()[1],
+                [packages_export, apply_line],
+            )
+            self.assertEqual(
+                runner(permission_grant_cert=certs)
+                .corepattern_runner_actions()[1],
+                [certs_export, apply_line],
+            )
+            granted = runner(
+                permission_grant_host=presence,
+                permission_grant_packages=presence,
+                permission_grant_cert=certs,
+            )
+            self.assertEqual(
+                granted.corepattern_runner_actions()[1],
+                [host_export, packages_export, certs_export, apply_line],
+            )
+            granted.permission_grants_dump = True
+            names, lines = granted.corepattern_runner_actions()
+            self.assertEqual(names, ["permission_grants_dump"])
+            self.assertEqual(
+                lines,
+                [
+                    "cat /data/system/packages.xml > "
+                    "/data/local/tmp/portal-packages.dump"
+                ],
+            )
+            granted.permission_grants_dump = False
+            granted.permission_grants_restore = True
+            names, lines = granted.corepattern_runner_actions()
+            self.assertEqual(names, ["permission_grants_restore"])
+            self.assertEqual(
+                lines, ["/data/local/tmp/portal-packages restore"]
+            )
+
+    def test_ota_prep_runner_script_matches_the_proven_commands(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                ota_prep=True,
+            )
+            provisioner.target = self.aloha_target()
+            names, lines = provisioner.corepattern_runner_actions()
+            self.assertEqual(names, ["ota_prep"])
+            broadcast = (
+                "/system/bin/runcon u:r:shell:s0 /system/bin/am broadcast -a "
+                "com.facebook.aloha.adb.OTA_CHECK_FOR_UPDATE -n "
+                "com.facebook.alohaapps.settings/"
+                "com.facebook.aloha.system.settings.adb.OtaIntentReceiver"
+            )
+            self.assertEqual(
+                lines,
+                [
+                    "/data/local/tmp/ota-flip",
+                    "/data/local/tmp/ue-flip",
+                    broadcast,
+                    "sleep 15",
+                    broadcast,
+                ],
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_script(names, lines),
+                "#!/system/bin/sh\n"
+                "exec 0</dev/null\n"
+                "exec >>/data/local/tmp/portal-helper.log 2>&1\n"
+                'echo "PORTAL_HELPER_BEGIN uid=$(id -u) actions=ota_prep"\n'
+                "/data/local/tmp/ota-flip\n"
+                "/data/local/tmp/ue-flip\n"
+                f"{broadcast}\n"
+                "sleep 15\n"
+                f"{broadcast}\n"
+                'echo "PORTAL_HELPER_END rc=$?"\n'
+                "sync\n",
+            )
+
+    def test_corepattern_grant_options_notice_tracks_only_unported_options(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+                permission_grant_host="com.facebook.alohaservices.presence",
+                permission_grant_packages=(
+                    "com.facebook.alohaservices.presence"
+                ),
+                permission_grant_cert="ab" * 32 + "," + "cd" * 32,
+            )
+            provisioner.target = self.aloha_target()
+            self.assertNotIn(
+                "COREPATTERN_GRANT_OPTIONS_UNUSED",
+                self.corepattern_exploit_output(provisioner),
+            )
+            provisioner.permission_grant_rules = (
+                "com.portal.permtester android.permission.MANAGE_USERS"
+            )
+            rules_output = self.corepattern_exploit_output(provisioner)
+            self.assertIn("COREPATTERN_GRANT_OPTIONS_UNUSED", rules_output)
+            self.assertIn(
+                "note=portal-packages applies its own grant set",
+                rules_output,
+            )
+            provisioner.permission_grant_rules = None
+            provisioner.permission_grant_remove_host_pastsigs = True
+            remove_output = self.corepattern_exploit_output(provisioner)
+            self.assertIn("COREPATTERN_GRANT_OPTIONS_UNUSED", remove_output)
+
+    def corepattern_exploit_output(
+        self, provisioner: PortalProvisioner
+    ) -> str:
+        boot_id = "11111111-1111-1111-1111-111111111111"
+        output = io.StringIO()
+        with (
+            mock.patch.object(provisioner, "prepare_corepattern_files"),
+            mock.patch.object(provisioner, "install_corepattern_runner"),
+            mock.patch.object(provisioner, "start_corepattern_exploit"),
+            mock.patch.object(
+                provisioner,
+                "adb_run",
+                return_value=subprocess.CompletedProcess(
+                    [], 0, boot_id + "\n"
+                ),
+            ),
+            mock.patch.object(
+                provisioner,
+                "wait_corepattern_helper",
+                return_value=(True, "ok"),
+            ),
+            mock.patch.object(sys, "stdout", output),
+        ):
+            self.assertTrue(provisioner.corepattern_exploit(1))
+        return output.getvalue()
+
+    def test_corepattern_helper_outcome_requires_the_grant_result(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+            )
+            provisioner.target = self.aloha_target()
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "PORTAL_HELPER_END rc=0\n", None
+                ),
+                (False, "the helper did not report the grant result"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "portal-packages: apply ok=1\n"
+                    "PORTAL_HELPER_END rc=0\n",
+                    None,
+                ),
+                (True, "ok"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "portal-packages: check ok=1 present=1\n"
+                    "PORTAL_HELPER_END rc=0\n",
+                    None,
+                ),
+                (True, "ok"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "portal-packages: apply ok=1\n"
+                    "PORTAL_HELPER_END rc=1\n",
+                    None,
+                ),
+                (False, "the helper exited with rc=1"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "PORTAL_HELPER_END rc=zero\n", None
+                ),
+                (False, "the helper end marker is malformed"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome("", None),
+                (False, "the helper log has no end marker"),
+            )
+            provisioner.permission_grants_dump = True
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "PORTAL_HELPER_END rc=0\n", 0
+                ),
+                (False, "the packages.xml dump is empty"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "PORTAL_HELPER_END rc=0\n", None
+                ),
+                (False, "the packages.xml dump was not written"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "PORTAL_HELPER_END rc=0\n", 4096
+                ),
+                (True, "ok"),
+            )
+
+    def test_corepattern_helper_outcome_judges_the_wireless_adb_lines(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                persistent_wireless_adb=True,
+            )
+            provisioner.target = self.aloha_target()
+            provisioner.persist_wireless_adb = True
+            property_line = (
+                "portal-adb-boot: property ok=1 value=5555 action=append\n"
+            )
+            provisioner.adb_framework_boot_configured = True
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    property_line + "PORTAL_HELPER_END rc=0\n", None
+                ),
+                (True, "ok"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "PORTAL_HELPER_END rc=0\n", None
+                ),
+                (False, "the helper did not report the wireless ADB property"),
+            )
+            provisioner.adb_framework_boot_configured = False
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    property_line
+                    + "portal-adb-boot: hook ok=1 action=patch config=0x200\n"
+                    + "PORTAL_HELPER_END rc=0\n",
+                    None,
+                ),
+                (True, "ok"),
+            )
+            output = io.StringIO()
+            with mock.patch.object(sys, "stdout", output):
+                self.assertEqual(
+                    provisioner.corepattern_helper_outcome(
+                        property_line
+                        + "portal-adb-boot: hook ok=0 reason=size\n"
+                        + "PORTAL_HELPER_END rc=0\n",
+                        None,
+                    ),
+                    (True, "ok"),
+                )
+            self.assertIn(
+                "WIRELESS_ADB_BOOT_HOOK_SKIPPED reason=size",
+                output.getvalue(),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    property_line
+                    + "WIRELESS_ADB_BOOT_HOOK_SKIPPED "
+                    "reason=runtime-paths-unavailable\n"
+                    + "PORTAL_HELPER_END rc=0\n",
+                    None,
+                ),
+                (True, "ok"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    property_line + "PORTAL_HELPER_END rc=0\n", None
+                ),
+                (False, "the helper did not report the ADB boot hook result"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    property_line
+                    + "portal-adb-boot: failed step=3 reason=open\n"
+                    + "PORTAL_HELPER_END rc=0\n",
+                    None,
+                ),
+                (False, "the helper did not report the ADB boot hook result"),
+            )
+
+    def test_ota_prep_outcome_requires_both_flip_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                ota_prep=True,
+            )
+            provisioner.target = self.aloha_target()
+            ota_ok = (
+                "OTA_FLIP info mode=apply pid=1 first_map=0x0 site=0x0 "
+                "vaddr=0x19f78\n"
+                "OTA_FLIP ok mode=apply pid=1 site=0x0 was=0x2a0003f8 "
+                "now=0x320003f8 changed=1 vaddr=0x19f78\n"
+            )
+            ue_ok = (
+                "UE_FLIP ok mode=apply pid=2 site=0x0 was=0x54000cca "
+                "now=0x14000066 changed=1 vaddr=0x3a90c\n"
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    ota_ok + ue_ok + "PORTAL_HELPER_END rc=0\n", None
+                ),
+                (True, "ok"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    ue_ok + "PORTAL_HELPER_END rc=0\n", None
+                ),
+                (False, "the helper did not report the otad cert flip"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    ota_ok + "PORTAL_HELPER_END rc=0\n", None
+                ),
+                (False, "the helper did not report the update_engine flip"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "OTA_FLIP fail mode=apply reason=site-mismatch "
+                    "site=0x0 got=0x0\n"
+                    + ue_ok
+                    + "PORTAL_HELPER_END rc=0\n",
+                    None,
+                ),
+                (False, "the helper did not report the otad cert flip"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    ota_ok
+                    + "UE_FLIP fail mode=apply "
+                    "reason=update-engine-not-found "
+                    "image=/system/bin/update_engine\n"
+                    + "PORTAL_HELPER_END rc=0\n",
+                    None,
+                ),
+                (False, "the helper did not report the update_engine flip"),
+            )
+
+    def test_corepattern_arm_failure_ignores_retries_and_helper_wait(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary)
+            )
+            self.assertEqual(provisioner.corepattern_arm_failure("", False), "")
+            self.assertEqual(
+                provisioner.corepattern_arm_failure(
+                    "[-] stage 5: attempt 0 did not plant; retrying\n",
+                    False,
+                ),
+                "",
+            )
+            self.assertEqual(
+                provisioner.corepattern_arm_failure(
+                    "[!] stage 5: the keep list is full, so descriptor 3 is "
+                    "left open unrecorded\n",
+                    False,
+                ),
+                "",
+            )
+            self.assertEqual(
+                provisioner.corepattern_arm_failure(
+                    "[!] stage 5: could not point the free slot at "
+                    "0xffffffbffe7fc000, so the write did not happen and the "
+                    "chain is as the release left it\n"
+                    "[-] stage 5: attempt 0 did not complete\n",
+                    False,
+                ),
+                "",
+            )
+            self.assertEqual(
+                provisioner.corepattern_arm_failure(
+                    "[-] stage 5: /data/local/tmp/portal-helper.log did not "
+                    "change after 120 s, so the helper did not run\n",
+                    True,
+                ),
+                "",
+            )
+            self.assertIn(
+                "stopping",
+                provisioner.corepattern_arm_failure(
+                    "[-] stage 5: stopping before the writes were "
+                    "confirmed\n",
+                    False,
+                ),
+            )
+            self.assertIn(
+                "did not land",
+                provisioner.corepattern_arm_failure(
+                    "[!] stage 5: the selinux_enforcing write did not land; "
+                    "stopping before the crash\n",
+                    False,
+                ),
+            )
+            self.assertIn(
+                "before it armed",
+                provisioner.corepattern_arm_failure("DONE\n", False),
+            )
+            self.assertEqual(
+                provisioner.corepattern_arm_failure("DONE\n", True), ""
+            )
+
+    def test_corepattern_prepare_warms_the_tools_for_each_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+            )
+            provisioner.target = self.aloha_target()
+            output = io.StringIO()
+            with (
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess([], 0, ""),
+                ) as adb_run,
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.prepare_corepattern_files()
+
+        self.assertIn(
+            "COREPATTERN_ADB_BOOT_WARM path=/data/local/tmp/portal-adb-boot",
+            output.getvalue(),
+        )
+        self.assertIn(
+            "COREPATTERN_OTA_FLIP_WARM path=/data/local/tmp/ota-flip",
+            output.getvalue(),
+        )
+        self.assertIn(
+            "COREPATTERN_UE_FLIP_WARM path=/data/local/tmp/ue-flip",
+            output.getvalue(),
+        )
+        commands = [call.args[0] for call in adb_run.call_args_list]
+        self.assertEqual(
+            commands,
+            [
+                [
+                    "shell",
+                    "rm",
+                    "-f",
+                    "/data/local/tmp/portal-helper.log",
+                    "/data/local/tmp/portal-arm.log",
+                    "/data/local/tmp/portal-packages.bak.tmp",
+                    "/data/local/tmp/portal-packages.new",
+                    "/data/local/tmp/portal-properties.new",
+                ],
+                [
+                    "shell",
+                    "touch",
+                    "/data/local/tmp/portal-helper.log",
+                    "/data/local/tmp/portal-arm.log",
+                    "/data/local/tmp/portal-packages.bak.tmp",
+                    "/data/local/tmp/portal-packages.new",
+                    "/data/local/tmp/portal-properties.new",
+                ],
+                ["shell", "touch", "/data/local/tmp/portal-packages.bak"],
+                [
+                    "shell",
+                    "chmod",
+                    "666",
+                    "/data/local/tmp/portal-helper.log",
+                    "/data/local/tmp/portal-arm.log",
+                    "/data/local/tmp/portal-packages.bak.tmp",
+                    "/data/local/tmp/portal-packages.new",
+                    "/data/local/tmp/portal-properties.new",
+                    "/data/local/tmp/portal-packages.bak",
+                ],
+                [
+                    "shell",
+                    "cp",
+                    "/data/local/tmp/portal-packages",
+                    "/data/local/tmp/portal-packages.warm",
+                ],
+                [
+                    "shell",
+                    "mv",
+                    "-f",
+                    "/data/local/tmp/portal-packages.warm",
+                    "/data/local/tmp/portal-packages",
+                ],
+                ["shell", "chmod", "0755", "/data/local/tmp/portal-packages"],
+                ["shell", "sync"],
+                [
+                    "shell",
+                    "cp",
+                    "/data/local/tmp/portal-adb-boot",
+                    "/data/local/tmp/portal-adb-boot.warm",
+                ],
+                [
+                    "shell",
+                    "mv",
+                    "-f",
+                    "/data/local/tmp/portal-adb-boot.warm",
+                    "/data/local/tmp/portal-adb-boot",
+                ],
+                ["shell", "chmod", "0755", "/data/local/tmp/portal-adb-boot"],
+                ["shell", "sync"],
+                [
+                    "shell",
+                    "cp",
+                    "/data/local/tmp/ota-flip",
+                    "/data/local/tmp/ota-flip.warm",
+                ],
+                [
+                    "shell",
+                    "mv",
+                    "-f",
+                    "/data/local/tmp/ota-flip.warm",
+                    "/data/local/tmp/ota-flip",
+                ],
+                ["shell", "chmod", "0755", "/data/local/tmp/ota-flip"],
+                ["shell", "sync"],
+                [
+                    "shell",
+                    "cp",
+                    "/data/local/tmp/ue-flip",
+                    "/data/local/tmp/ue-flip.warm",
+                ],
+                [
+                    "shell",
+                    "mv",
+                    "-f",
+                    "/data/local/tmp/ue-flip.warm",
+                    "/data/local/tmp/ue-flip",
+                ],
+                ["shell", "chmod", "0755", "/data/local/tmp/ue-flip"],
+                ["shell", "sync"],
+            ],
+        )
+
+    def test_corepattern_prepare_warms_the_hook_blob_for_each_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                persistent_wireless_adb=True,
+            )
+            provisioner.target = self.aloha_target()
+            provisioner.persist_wireless_adb = True
+            provisioner.uid1000_runtime_apk_remote = (
+                "/data/app/dev.portal.uid1000runtime-1/base.apk"
+            )
+            provisioner.uid1000_runtime_library_remote = (
+                "/data/app/dev.portal.uid1000runtime-1/lib/arm64/"
+                "libportal_uid1000_watch.so"
+            )
+            with mock.patch.object(
+                provisioner,
+                "adb_run",
+                return_value=subprocess.CompletedProcess([], 0, ""),
+            ) as adb_run:
+                provisioner.prepare_corepattern_files()
+
+        commands = [call.args[0] for call in adb_run.call_args_list]
+        self.assertEqual(
+            commands[-1],
+            ["shell", "cat", "/data/local/tmp/portal-uid1000-hook.bin"],
+        )
+
+    def test_corepattern_prepare_fails_clearly_when_the_warm_copy_fails(
+        self,
+    ) -> None:
+        for remote, label in (
+            ("/data/local/tmp/portal-packages", "portal-packages"),
+            ("/data/local/tmp/portal-adb-boot", "portal-adb-boot"),
+            ("/data/local/tmp/ota-flip", "ota-flip"),
+            ("/data/local/tmp/ue-flip", "ue-flip"),
+        ):
+            with self.subTest(remote=remote):
+                with tempfile.TemporaryDirectory() as temporary:
+                    provisioner = PortalProvisioner(
+                        "192.0.2.1:5555",
+                        1,
+                        pathlib.Path(temporary),
+                        permission_grants=True,
+                    )
+                    provisioner.target = self.aloha_target()
+
+                    def adb_run(arguments, timeout=None, check=False):
+                        if arguments[:3] == ["shell", "cp", remote]:
+                            raise ProvisionError(
+                                f"command failed (1): adb shell cp {remote} "
+                                f"{remote}.warm\n"
+                                "cp: read-only file system\n"
+                            )
+                        return subprocess.CompletedProcess(arguments, 0, "")
+
+                    with mock.patch.object(
+                        provisioner, "adb_run", side_effect=adb_run
+                    ):
+                        with self.assertRaisesRegex(
+                            ProvisionError,
+                            f"could not warm the corepattern {label} copy",
+                        ):
+                            provisioner.prepare_corepattern_files()
+
+    def test_corepattern_wait_fails_fast_when_the_device_reboots(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary)
+            )
+            provisioner.target = self.aloha_target()
+            boot_before = "11111111-1111-1111-1111-111111111111"
+            boot_after = "22222222-2222-2222-2222-222222222222"
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments[2] == "/data/local/tmp/portal-arm.log":
+                    return subprocess.CompletedProcess(arguments, 0, "")
+                if arguments[2] == "/data/local/tmp/portal-helper.log":
+                    return subprocess.CompletedProcess(arguments, 0, "")
+                return subprocess.CompletedProcess(
+                    arguments, 0, boot_after + "\n"
+                )
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch("provision_portal.time.sleep") as sleep,
+            ):
+                ok, reason = provisioner.wait_corepattern_helper(
+                    1, boot_before
+                )
+
+        self.assertFalse(ok)
+        self.assertEqual(reason, "the device rebooted during the run")
+        sleep.assert_not_called()
+
+    def test_corepattern_wait_tolerates_transient_adb_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary)
+            )
+            provisioner.target = self.aloha_target()
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            helper_reads = 0
+
+            def adb_run(arguments, timeout=None, check=False):
+                nonlocal helper_reads
+                if arguments[2] == "/data/local/tmp/portal-arm.log":
+                    return subprocess.CompletedProcess(
+                        arguments, 0, COREPATTERN_ARMED_MARKER + "\n"
+                    )
+                if arguments[2] == "/data/local/tmp/portal-helper.log":
+                    helper_reads += 1
+                    if helper_reads == 1:
+                        return subprocess.CompletedProcess(arguments, 0, "")
+                    return subprocess.CompletedProcess(
+                        arguments,
+                        0,
+                        "portal-packages: apply ok=1\n"
+                        "PORTAL_HELPER_END rc=0\n",
+                    )
+                raise ProvisionError("command timed out: boot id read")
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch("provision_portal.time.sleep") as sleep,
+            ):
+                ok, reason = provisioner.wait_corepattern_helper(1, boot_id)
+
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ok")
+        sleep.assert_called_once()
+
+    def test_corepattern_exploit_snapshots_the_boot_id_before_starting(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+            )
+            provisioner.target = self.aloha_target()
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            seen = []
+
+            def adb_run(arguments, timeout=None, check=False):
+                seen.append(list(arguments))
+                return subprocess.CompletedProcess(arguments, 0, boot_id + "\n")
+
+            def start() -> None:
+                seen.append(["start"])
+
+            with (
+                mock.patch.object(provisioner, "prepare_corepattern_files"),
+                mock.patch.object(provisioner, "install_corepattern_runner"),
+                mock.patch.object(
+                    provisioner, "start_corepattern_exploit", side_effect=start
+                ),
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(
+                    provisioner,
+                    "wait_corepattern_helper",
+                    return_value=(True, "ok"),
+                ) as wait,
+            ):
+                self.assertTrue(provisioner.corepattern_exploit(1))
+
+        boot_read = ["shell", "cat", "/proc/sys/kernel/random/boot_id"]
+        self.assertIn(boot_read, seen)
+        self.assertLess(seen.index(boot_read), seen.index(["start"]))
+        wait.assert_called_once_with(1, boot_id)
+        self.assertIn(["reboot"], seen)
+
+    def test_ota_prep_success_keeps_the_armed_exploit_running(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                ota_prep=True,
+            )
+            provisioner.target = self.aloha_target()
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            seen = []
+            output = io.StringIO()
+
+            def adb_run(arguments, timeout=None, check=False):
+                seen.append(list(arguments))
+                return subprocess.CompletedProcess(arguments, 0, boot_id + "\n")
+
+            with (
+                mock.patch.object(provisioner, "prepare_corepattern_files"),
+                mock.patch.object(provisioner, "install_corepattern_runner"),
+                mock.patch.object(provisioner, "start_corepattern_exploit"),
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(
+                    provisioner,
+                    "wait_corepattern_helper",
+                    return_value=(True, "ok"),
+                ),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                self.assertTrue(provisioner.corepattern_exploit(1))
+
+        self.assertNotIn(["reboot"], seen)
+        self.assertIn("COREPATTERN_OTA_PREP_KEEP_ARMED", output.getvalue())
+
+    def test_ota_prep_failure_keeps_the_clean_retry_reboot(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                ota_prep=True,
+            )
+            provisioner.target = self.aloha_target()
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            seen = []
+            output = io.StringIO()
+
+            def adb_run(arguments, timeout=None, check=False):
+                seen.append(list(arguments))
+                return subprocess.CompletedProcess(arguments, 0, boot_id + "\n")
+
+            with (
+                mock.patch.object(provisioner, "prepare_corepattern_files"),
+                mock.patch.object(provisioner, "install_corepattern_runner"),
+                mock.patch.object(provisioner, "start_corepattern_exploit"),
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(
+                    provisioner,
+                    "wait_corepattern_helper",
+                    return_value=(False, "timeout"),
+                ),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                self.assertFalse(provisioner.corepattern_exploit(1))
+
+        self.assertIn(["reboot"], seen)
+        self.assertNotIn("COREPATTERN_OTA_PREP_KEEP_ARMED", output.getvalue())
+
+    def test_ota_prep_provision_returns_after_one_boot(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, directory, ota_prep=True
+            )
+            target = self.aloha_target()
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            states: list[str] = []
+            output = io.StringIO()
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 1, boot_id + "\n"
+                    ),
+                ),
+                mock.patch.object(provisioner, "stage"),
+                mock.patch("provision_portal.build"),
+                mock.patch.object(
+                    provisioner, "corepattern_exploit", return_value=True
+                ) as exploit,
+                mock.patch.object(
+                    provisioner,
+                    "write_state",
+                    side_effect=lambda status, *rest: states.append(status),
+                ),
+                mock.patch.object(provisioner, "reboot") as reboot,
+                mock.patch.object(
+                    provisioner, "connect_after_reboot"
+                ) as connect_after_reboot,
+                mock.patch.object(
+                    provisioner, "verify_across_two_reboots"
+                ) as verify,
+                mock.patch.dict(
+                    os.environ, {"PORTAL_SKIP_CLEAN_BOOT": "1"}
+                ),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.target = target
+                provisioner.provision()
+
+        exploit.assert_called_once_with(1)
+        reboot.assert_not_called()
+        connect_after_reboot.assert_not_called()
+        verify.assert_not_called()
+        self.assertEqual(states, ["pending", "complete"])
+        self.assertIn(
+            f"OTA_PREP_INSTALLED boot_id={boot_id} flips=2 trigger=2 "
+            "next=ready",
+            output.getvalue(),
+        )
+
+    def test_permission_grants_dump_and_restore_report_their_own_marker(
+        self,
+    ) -> None:
+        cases = (
+            (
+                {"permission_grants_dump": True},
+                "PERMISSION_GRANTS_DUMPED boot_id={boot_id} next=ready "
+                "path=/data/local/tmp/portal-packages.dump",
+            ),
+            (
+                {"permission_grants_restore": True},
+                "PERMISSION_GRANTS_RESTORED boot_id={boot_id} next=ready "
+                "note=packages.xml put back",
+            ),
+        )
+        for extra, marker in cases:
+            with self.subTest(marker=marker.split(" ")[0]):
+                with tempfile.TemporaryDirectory() as temporary:
+                    provisioner = PortalProvisioner(
+                        "192.0.2.1:5555",
+                        1,
+                        pathlib.Path(temporary),
+                        permission_grants=True,
+                        **extra,
+                    )
+                    target = self.aloha_target()
+                    boot_id = "11111111-1111-1111-1111-111111111111"
+                    output = io.StringIO()
+                    with (
+                        mock.patch.object(provisioner, "connect"),
+                        mock.patch.object(
+                            provisioner, "verify_target", return_value=target
+                        ),
+                        mock.patch.object(
+                            provisioner,
+                            "adb_run",
+                            return_value=subprocess.CompletedProcess(
+                                [], 1, boot_id + "\n"
+                            ),
+                        ),
+                        mock.patch.object(provisioner, "stage"),
+                        mock.patch("provision_portal.build"),
+                        mock.patch.object(
+                            provisioner, "corepattern_exploit", return_value=True
+                        ),
+                        mock.patch.object(provisioner, "write_state"),
+                        mock.patch.object(provisioner, "reboot"),
+                        mock.patch.object(
+                            provisioner,
+                            "connect_after_reboot",
+                            return_value=boot_id,
+                        ),
+                        mock.patch.object(
+                            provisioner, "verify_across_two_reboots"
+                        ),
+                        mock.patch.dict(
+                            os.environ, {"PORTAL_SKIP_CLEAN_BOOT": "1"}
+                        ),
+                        mock.patch.object(sys, "stdout", output),
+                    ):
+                        provisioner.target = target
+                        provisioner.provision()
+
+                text = output.getvalue()
+                self.assertIn(marker.format(boot_id=boot_id), text)
+                self.assertNotIn("PERMISSION_GRANTS_INSTALLED", text)
+
+
+class ScreenChecklistCliTest(unittest.TestCase):
+    PACKAGE = "dev.portal.setupscreen"
+    START = f"am start -n {PACKAGE}/.SetupActivity"
+    BOOT_BEFORE = "11111111-1111-1111-1111-111111111111"
+    BOOT_AFTER = "22222222-2222-2222-2222-222222222222"
+
+    @staticmethod
+    def corepattern_target():
+        return next(
+            target
+            for target in TARGETS
+            if target.key == "portal-plus-aloha-1041552900018050"
+        )
+
+    @staticmethod
+    def address_discovery_target():
+        return next(
+            target
+            for target in TARGETS
+            if target.key == "portal-10-omni-3051355900018050"
+        )
+
+    def started(
+        self, directory: pathlib.Path, **options: object
+    ) -> PortalProvisioner:
+        return PortalProvisioner(
+            "818PGA02P1200D15",
+            1,
+            directory,
+            screen_package=self.PACKAGE,
+            **options,
+        )
+
+    def commands(self, adb_run) -> list[list[str]]:
+        return [entry.args[0] for entry in adb_run.call_args_list]
+
+    def needs_wifi_dialog_body(self) -> str:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Show-PortalNeedsWifi \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no needs-wifi dialog function")
+        return body.group(1)
+
+    def screen_harness(self, body: str) -> str:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        root = str(tools.parent).replace("'", "''")
+        return (
+            "$ErrorActionPreference = 'Stop'\n"
+            f"$ToolRoot = '{root}'\n"
+            ". (Join-Path $ToolRoot 'OpenPortalTools.ps1')\n"
+            + body
+        )
+
+    def run_screen_powershell(
+        self, script: str
+    ) -> subprocess.CompletedProcess[str]:
+        command = None
+        for name in ("powershell", "pwsh"):
+            found = shutil.which(name)
+            if found:
+                command = [found, "-NoProfile"]
+                if os.name == "nt":
+                    command += ["-ExecutionPolicy", "Bypass"]
+                break
+        if command is None:
+            self.skipTest("PowerShell is not available")
+        with tempfile.TemporaryDirectory() as temporary:
+            harness = pathlib.Path(temporary) / "harness.ps1"
+            harness.write_text(script, encoding="utf-8")
+            return subprocess.run(
+                command + ["-File", str(harness)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+
+    def state_payload(
+        self, result: subprocess.CompletedProcess[str]
+    ) -> dict:
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        command = re.search(r"^COMMAND: (.*)$", result.stdout, re.M)
+        if not command:
+            self.fail("the harness sent no state command")
+        payload = re.search(r"--es state '(.*)'$", command.group(1).strip())
+        if not payload:
+            self.fail("the state command carries no payload")
+        return json.loads(payload.group(1).replace('\\"', '"'))
+
+    def test_flag_parses_and_asks_for_no_device_action(self) -> None:
+        with mock.patch.object(
+            sys,
+            "argv",
+            ["provision_portal.py", "--screen-package", self.PACKAGE],
+        ):
+            arguments = parse_args()
+
+        self.assertEqual(arguments.screen_package, self.PACKAGE)
+        self.assertFalse(arguments.screen_steps)
+
+        with mock.patch.object(
+            sys,
+            "argv",
+            [
+                "provision_portal.py",
+                "--screen-package",
+                self.PACKAGE,
+                "--screen-steps",
+            ],
+        ):
+            arguments = parse_args()
+
+        self.assertTrue(arguments.screen_steps)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+            self.assertEqual(provisioner.requested_actions(), {})
+            self.assertFalse(provisioner.privileged_requested())
+
+    def test_the_steps_flag_needs_the_screen_package(self) -> None:
+        with mock.patch.object(
+            sys, "argv", ["provision_portal.py", "--screen-steps"]
+        ):
+            with self.assertRaises(SystemExit):
+                parse_args()
+
+    def test_every_restart_counts_down_on_the_screen_first(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+            with (
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess([], 0, ""),
+                ) as adb_run,
+                mock.patch("provision_portal.time.sleep") as sleep,
+            ):
+                provisioner.reboot_device()
+
+            self.assertEqual(
+                self.commands(adb_run),
+                [
+                    ["shell", f"{self.START} --es countdown 'Rebooting in 3...'"],
+                    ["shell", f"{self.START} --es countdown 'Rebooting in 2...'"],
+                    ["shell", f"{self.START} --es countdown 'Rebooting in 1...'"],
+                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                    ["reboot"],
+                    ["get-state"],
+                ],
+            )
+            self.assertEqual(
+                [entry.args[0] for entry in sleep.call_args_list], [1, 1, 1]
+            )
+
+    def test_the_countdown_carries_its_reason_and_the_given_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+            with (
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess([], 0, ""),
+                ) as adb_run,
+                mock.patch("provision_portal.time.sleep") as sleep,
+            ):
+                provisioner.reboot_device(reason="Loading the exploit", seconds=4)
+
+            self.assertEqual(
+                self.commands(adb_run),
+                [
+                    [
+                        "shell",
+                        f"{self.START} --es countdown 'Rebooting in 4...' "
+                        "--es countdownreason 'Loading the exploit'",
+                    ],
+                    [
+                        "shell",
+                        f"{self.START} --es countdown 'Rebooting in 3...' "
+                        "--es countdownreason 'Loading the exploit'",
+                    ],
+                    [
+                        "shell",
+                        f"{self.START} --es countdown 'Rebooting in 2...' "
+                        "--es countdownreason 'Loading the exploit'",
+                    ],
+                    [
+                        "shell",
+                        f"{self.START} --es countdown 'Rebooting in 1...' "
+                        "--es countdownreason 'Loading the exploit'",
+                    ],
+                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                    ["reboot"],
+                    ["get-state"],
+                ],
+            )
+            self.assertEqual(
+                [entry.args[0] for entry in sleep.call_args_list], [1, 1, 1, 1]
+            )
+
+    def test_without_the_flag_only_the_restart_is_sent(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "818PGA02P1200D15", 1, pathlib.Path(temporary)
+            )
+            with (
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess([], 0, ""),
+                ) as adb_run,
+                mock.patch("provision_portal.time.sleep") as sleep,
+            ):
+                provisioner.screen_step("Starting from a clean boot", "active")
+                provisioner.screen_show()
+                provisioner.screen_finish_steps()
+                provisioner.reboot_device()
+
+            self.assertEqual(
+                self.commands(adb_run),
+                [
+                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                    ["reboot"],
+                    ["get-state"],
+                ],
+            )
+            sleep.assert_not_called()
+
+    def test_a_restart_that_lands_is_not_sent_again(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+            boot_id = [self.BOOT_BEFORE]
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments == ["reboot"]:
+                    boot_id[0] = self.BOOT_AFTER
+                    return subprocess.CompletedProcess(arguments, 0, "")
+                if arguments == ["get-state"]:
+                    return subprocess.CompletedProcess(arguments, 0, "device\n")
+                return subprocess.CompletedProcess(
+                    arguments, 0, boot_id[0] + "\n"
+                )
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run) as adb,
+                mock.patch("provision_portal.time.sleep"),
+            ):
+                provisioner.reboot_device()
+
+            commands = self.commands(adb)
+            self.assertEqual(commands.count(["reboot"]), 1)
+            self.assertEqual(
+                commands[-3:],
+                [
+                    ["reboot"],
+                    ["get-state"],
+                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                ],
+            )
+
+    def test_a_restart_the_portal_missed_is_sent_again(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+            restarts = 0
+
+            def adb_run(arguments, timeout=None, check=False):
+                nonlocal restarts
+                if arguments == ["reboot"]:
+                    restarts += 1
+                    return subprocess.CompletedProcess(arguments, 0, "")
+                if arguments == ["get-state"]:
+                    if restarts >= 2:
+                        return subprocess.CompletedProcess(
+                            arguments, 1, "error: device not found\n"
+                        )
+                    return subprocess.CompletedProcess(arguments, 0, "device\n")
+                return subprocess.CompletedProcess(
+                    arguments, 0, self.BOOT_BEFORE + "\n"
+                )
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch("provision_portal.time.sleep"),
+            ):
+                provisioner.reboot_device(down_wait_seconds=0)
+
+            self.assertEqual(restarts, 2)
+
+    def test_a_restart_that_never_reached_the_portal_is_sent_again(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+            restarts = 0
+            link_down = False
+            boot_id = [self.BOOT_BEFORE]
+
+            def adb_run(arguments, timeout=None, check=False):
+                nonlocal restarts, link_down
+                if arguments == ["reboot"]:
+                    restarts += 1
+                    if restarts == 1:
+                        link_down = True
+                        return subprocess.CompletedProcess(
+                            arguments, 1, "error: device not found\n"
+                        )
+                    boot_id[0] = self.BOOT_AFTER
+                    return subprocess.CompletedProcess(arguments, 0, "")
+                if arguments == ["get-state"]:
+                    if link_down:
+                        link_down = False
+                        return subprocess.CompletedProcess(
+                            arguments, 1, "error: device not found\n"
+                        )
+                    return subprocess.CompletedProcess(arguments, 0, "device\n")
+                return subprocess.CompletedProcess(arguments, 0, boot_id[0] + "\n")
+
+            output = io.StringIO()
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run) as adb,
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.reboot_device()
+
+            self.assertEqual(self.commands(adb).count(["reboot"]), 2)
+            self.assertIn("REBOOT_RETRY attempt=1", output.getvalue())
+
+    def test_a_restart_that_lands_without_an_acknowledgement_is_not_sent_again(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+            link_down = False
+            boot_id = [self.BOOT_BEFORE]
+
+            def adb_run(arguments, timeout=None, check=False):
+                nonlocal link_down
+                if arguments == ["reboot"]:
+                    link_down = True
+                    boot_id[0] = self.BOOT_AFTER
+                    return subprocess.CompletedProcess(
+                        arguments, 1, "error: closed\n"
+                    )
+                if arguments == ["get-state"]:
+                    if link_down:
+                        link_down = False
+                        return subprocess.CompletedProcess(
+                            arguments, 1, "error: device not found\n"
+                        )
+                    return subprocess.CompletedProcess(arguments, 0, "device\n")
+                return subprocess.CompletedProcess(arguments, 0, boot_id[0] + "\n")
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run) as adb,
+                mock.patch("provision_portal.time.sleep"),
+            ):
+                provisioner.reboot_device()
+
+            self.assertEqual(self.commands(adb).count(["reboot"]), 1)
+
+    def test_a_lost_tcp_link_is_reconnected_before_the_restart_is_sent_again(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary)
+            )
+            restarts = 0
+            link_down = False
+            boot_id = [self.BOOT_BEFORE]
+
+            def fake_run(arguments, timeout=None, check=False):
+                nonlocal restarts, link_down
+                if arguments == ["adb", "connect", "192.0.2.1:5555"]:
+                    link_down = False
+                    return subprocess.CompletedProcess(arguments, 0, "")
+                command = arguments[3:]
+                if command == ["reboot"]:
+                    restarts += 1
+                    if restarts == 1:
+                        link_down = True
+                        return subprocess.CompletedProcess(
+                            arguments, 1, "error: device not found\n"
+                        )
+                    boot_id[0] = self.BOOT_AFTER
+                    return subprocess.CompletedProcess(arguments, 0, "")
+                if command == ["get-state"]:
+                    if link_down:
+                        return subprocess.CompletedProcess(
+                            arguments, 1, "error: device not found\n"
+                        )
+                    return subprocess.CompletedProcess(arguments, 0, "device\n")
+                return subprocess.CompletedProcess(arguments, 0, boot_id[0] + "\n")
+
+            with (
+                mock.patch.object(provisioner, "run", side_effect=fake_run) as run,
+                mock.patch("provision_portal.time.sleep"),
+            ):
+                provisioner.reboot_device()
+
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(
+                len(
+                    [
+                        command
+                        for command in commands
+                        if command[3:] == ["reboot"]
+                    ]
+                ),
+                2,
+            )
+            self.assertIn(["adb", "connect", "192.0.2.1:5555"], commands)
+
+    def test_a_portal_that_never_goes_down_ends_with_the_power_button_error(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments == ["get-state"]:
+                    return subprocess.CompletedProcess(arguments, 0, "device\n")
+                return subprocess.CompletedProcess(
+                    arguments, 0, self.BOOT_BEFORE + "\n"
+                )
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run) as adb,
+                mock.patch("provision_portal.time.sleep"),
+            ):
+                with self.assertRaises(ProvisionError) as raised:
+                    provisioner.reboot_device(down_wait_seconds=0)
+
+            self.assertEqual(self.commands(adb).count(["reboot"]), 3)
+            self.assertIn("did not restart", str(raised.exception))
+            self.assertIn("power button", str(raised.exception))
+
+    def test_the_steps_are_ticked_by_their_exact_names(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary), screen_steps=True
+            )
+            with mock.patch.object(
+                provisioner,
+                "adb_run",
+                return_value=subprocess.CompletedProcess([], 0, ""),
+            ) as adb_run:
+                provisioner.screen_step(
+                    "Restarting to check the changes stick", "active"
+                )
+
+            self.assertEqual(
+                self.commands(adb_run),
+                [
+                    [
+                        "shell",
+                        f"{self.START} --es substep "
+                        "'Restarting to check the changes stick' "
+                        "--es substate 'active'",
+                    ]
+                ],
+            )
+
+    def test_a_successful_attempt_ticks_the_setup_steps_and_the_cleanup_reboot(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary),
+                permission_grants=True,
+                screen_steps=True,
+            )
+            provisioner.target = self.corepattern_target()
+
+            def adb_run(arguments, timeout=None, check=False):
+                return subprocess.CompletedProcess(
+                    arguments, 0, self.BOOT_BEFORE + "\n"
+                )
+
+            with (
+                mock.patch.object(provisioner, "prepare_corepattern_files"),
+                mock.patch.object(provisioner, "install_corepattern_runner"),
+                mock.patch.object(provisioner, "start_corepattern_exploit"),
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run) as adb,
+                mock.patch.object(
+                    provisioner,
+                    "wait_corepattern_helper",
+                    return_value=(True, "ok"),
+                ),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+            ):
+                self.assertTrue(provisioner.corepattern_exploit(1))
+
+            self.assertEqual(
+                self.commands(adb),
+                [
+                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                    [
+                        "shell",
+                        f"{self.START} --es substep "
+                        "'Setting up the wireless recovery channel' "
+                        "--es substate 'done'",
+                    ],
+                    [
+                        "shell",
+                        f"{self.START} --es substep "
+                        "'Keeping ADB alive across restarts' "
+                        "--es substate 'done'",
+                    ],
+                    [
+                        "shell",
+                        f"{self.START} --es substep "
+                        "'Restarting to apply the changes' "
+                        "--es substate 'active'",
+                    ],
+                    ["shell", f"{self.START} --es countdown 'Rebooting in 3...'"],
+                    ["shell", f"{self.START} --es countdown 'Rebooting in 2...'"],
+                    ["shell", f"{self.START} --es countdown 'Rebooting in 1...'"],
+                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                    ["reboot"],
+                    ["get-state"],
+                ],
+            )
+
+    def test_the_phase_1_run_ticks_the_five_steps_in_order(self) -> None:
+        boot_before = "11111111-1111-1111-1111-111111111111"
+        boot_after = "22222222-2222-2222-2222-222222222222"
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary),
+                persistent_wireless_adb=True,
+                screen_steps=True,
+            )
+            target = self.corepattern_target()
+            boot_ids = [boot_before, boot_after, boot_after]
+            output = io.StringIO()
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments[:3] == [
+                    "shell",
+                    "cat",
+                    "/proc/sys/kernel/random/boot_id",
+                ]:
+                    return subprocess.CompletedProcess(
+                        arguments, 0, boot_ids.pop(0) + "\n"
+                    )
+                if arguments[1:3] == ["test", "-f"]:
+                    return subprocess.CompletedProcess(arguments, 1, "")
+                return subprocess.CompletedProcess(arguments, 0, "")
+
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run) as adb,
+                mock.patch.object(provisioner, "stage"),
+                mock.patch("provision_portal.build"),
+                mock.patch.object(provisioner, "install_corepattern_runner"),
+                mock.patch.object(
+                    provisioner,
+                    "wait_corepattern_helper",
+                    return_value=(True, "ok"),
+                ),
+                mock.patch.object(
+                    provisioner, "install_uid1000_runtime_payload"
+                ),
+                mock.patch.object(provisioner, "prepare_camera_light_install"),
+                mock.patch.object(
+                    provisioner, "disable_adb_authorization_timeout"
+                ),
+                mock.patch.object(provisioner, "verify_requested_state"),
+                mock.patch.object(provisioner, "write_state"),
+                mock.patch.object(provisioner, "reboot_device"),
+                mock.patch.object(
+                    provisioner,
+                    "connect_after_reboot",
+                    return_value=boot_after,
+                ),
+                mock.patch.object(provisioner, "push_text_atomic"),
+                mock.patch.dict(os.environ),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                os.environ.pop("PORTAL_SKIP_CLEAN_BOOT", None)
+                provisioner.target = target
+                provisioner.provision()
+
+            names = [
+                re.search(
+                    r"--es substep '([^']+)'", " ".join(command)
+                ).group(1)
+                for command in self.commands(adb)
+                if "substep" in " ".join(command)
+            ]
+            self.assertEqual(list(dict.fromkeys(names)), list(SCREEN_STEPS))
+
+    def test_a_failed_attempt_ticks_no_step_and_still_counts_down(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary),
+                permission_grants=True,
+                screen_steps=True,
+            )
+            provisioner.target = self.corepattern_target()
+
+            def adb_run(arguments, timeout=None, check=False):
+                return subprocess.CompletedProcess(
+                    arguments, 0, self.BOOT_BEFORE + "\n"
+                )
+
+            with (
+                mock.patch.object(provisioner, "prepare_corepattern_files"),
+                mock.patch.object(provisioner, "install_corepattern_runner"),
+                mock.patch.object(provisioner, "start_corepattern_exploit"),
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run) as adb,
+                mock.patch.object(
+                    provisioner,
+                    "wait_corepattern_helper",
+                    return_value=(False, "timeout"),
+                ),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+            ):
+                self.assertFalse(provisioner.corepattern_exploit(1))
+
+            commands = self.commands(adb)
+            self.assertFalse(
+                [command for command in commands if "substep" in " ".join(command)],
+                commands,
+            )
+            self.assertEqual(commands[-1], ["get-state"])
+            self.assertEqual(commands[-2], ["reboot"])
+            self.assertEqual(
+                len(
+                    [
+                        command
+                        for command in commands
+                        if "countdown" in " ".join(command)
+                    ]
+                ),
+                3,
+            )
+
+    def test_a_run_that_owns_no_step_still_announces_its_restarts(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary), permission_grants=True
+            )
+            provisioner.target = self.corepattern_target()
+
+            def adb_run(arguments, timeout=None, check=False):
+                return subprocess.CompletedProcess(
+                    arguments, 0, self.BOOT_BEFORE + "\n"
+                )
+
+            with (
+                mock.patch.object(provisioner, "prepare_corepattern_files"),
+                mock.patch.object(provisioner, "install_corepattern_runner"),
+                mock.patch.object(provisioner, "start_corepattern_exploit"),
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run) as adb,
+                mock.patch.object(
+                    provisioner,
+                    "wait_corepattern_helper",
+                    return_value=(True, "ok"),
+                ),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+            ):
+                self.assertTrue(provisioner.corepattern_exploit(1))
+
+            commands = self.commands(adb)
+            self.assertFalse(
+                [
+                    command
+                    for command in commands
+                    if "substep" in " ".join(command)
+                ],
+                commands,
+            )
+            self.assertEqual(
+                [
+                    command
+                    for command in commands
+                    if "countdown" in " ".join(command)
+                ],
+                [
+                    [
+                        "shell",
+                        f"{self.START} --es countdown "
+                        f"'Rebooting in {remaining}...' "
+                        "--es countdownreason 'Applying the changes'",
+                    ]
+                    for remaining in range(10, 0, -1)
+                ],
+            )
+            self.assertEqual(commands.count(["reboot"]), 1)
+
+    def test_the_ghostlock_cleanup_restart_carries_its_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary), debloat=True, block_remote_wipe=True
+            )
+            provisioner.target = next(
+                target
+                for target in TARGETS
+                if target.key == "portal-go-terry-5051355900018050"
+            )
+            real_popen = subprocess.Popen
+            script = (
+                "import sys\n"
+                "sys.stdout.write('provision actions complete ok=1\\n')\n"
+                "sys.stdout.flush()\n"
+            )
+            action_processes: list[subprocess.Popen[bytes]] = []
+
+            def action_process(
+                *args: object, **kwargs: object
+            ) -> subprocess.Popen[bytes]:
+                process = real_popen(
+                    [sys.executable, "-c", script],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    bufsize=0,
+                )
+                action_processes.append(process)
+                return process
+
+            with (
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess([], 0, ""),
+                ) as adb,
+                mock.patch(
+                    "provision_portal.subprocess.Popen",
+                    side_effect=action_process,
+                ),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+            ):
+                self.assertTrue(provisioner.exploit(0x1000, 0x2000, 1))
+            for process in action_processes:
+                assert process.stdout is not None
+                process.stdout.close()
+
+            commands = self.commands(adb)
+            countdowns = [
+                command
+                for command in commands
+                if "countdown" in " ".join(command)
+            ]
+            self.assertEqual(
+                countdowns,
+                [
+                    [
+                        "shell",
+                        f"{self.START} --es countdown "
+                        f"'Rebooting in {remaining}...' "
+                        "--es countdownreason 'Applying the changes'",
+                    ]
+                    for remaining in range(10, 0, -1)
+                ],
+            )
+            self.assertEqual(commands.count(["reboot"]), 1)
+
+    def test_every_nested_run_inherits_the_screen_package(self) -> None:
+        source = (ROOT / "tools/provision_portal.py").read_text(
+            encoding="utf-8"
+        )
+        start = source.index("    def provision(self) -> None:")
+        body = source[start:source.index("\n\ndef ", start)]
+        nested = body.count("PortalProvisioner(")
+        self.assertGreater(nested, 0)
+        self.assertEqual(
+            body.count("screen_package=self.screen_package,"), nested
+        )
+        self.assertNotIn("screen_steps", body)
+
+    def test_the_checklist_comes_back_right_after_a_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments[:3] == [
+                    "shell",
+                    "cat",
+                    "/proc/sys/kernel/random/boot_id",
+                ]:
+                    return subprocess.CompletedProcess(
+                        arguments, 0, self.BOOT_AFTER + "\n"
+                    )
+                return subprocess.CompletedProcess(arguments, 0, "1\n")
+
+            with mock.patch.object(provisioner, "adb_run", side_effect=adb_run) as adb:
+                self.assertEqual(
+                    provisioner.connect_after_reboot(self.BOOT_BEFORE),
+                    self.BOOT_AFTER,
+                )
+
+            self.assertEqual(
+                self.commands(adb)[-1],
+                ["shell", self.START],
+            )
+
+    def test_the_steps_the_run_never_reached_are_finished(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary), screen_steps=True
+            )
+            with mock.patch.object(
+                provisioner,
+                "adb_run",
+                return_value=subprocess.CompletedProcess([], 0, ""),
+            ) as adb_run:
+                provisioner.screen_step(
+                    "Setting up the wireless recovery channel", "active"
+                )
+                provisioner.screen_step(
+                    "Keeping ADB alive across restarts", "done"
+                )
+                provisioner.screen_finish_steps()
+
+            self.assertEqual(
+                self.commands(adb_run),
+                [
+                    [
+                        "shell",
+                        f"{self.START} --es substep "
+                        "'Setting up the wireless recovery channel' "
+                        "--es substate 'active'",
+                    ],
+                    [
+                        "shell",
+                        f"{self.START} --es substep "
+                        "'Keeping ADB alive across restarts' "
+                        "--es substate 'done'",
+                    ],
+                    [
+                        "shell",
+                        f"{self.START} --es substep "
+                        "'Starting from a clean boot' --es substate 'done'",
+                    ],
+                    [
+                        "shell",
+                        f"{self.START} --es substep "
+                        "'Setting up the wireless recovery channel' "
+                        "--es substate 'done'",
+                    ],
+                    [
+                        "shell",
+                        f"{self.START} --es substep "
+                        "'Restarting to apply the changes' --es substate 'done'",
+                    ],
+                    [
+                        "shell",
+                        f"{self.START} --es substep "
+                        "'Restarting to check the changes stick' "
+                        "--es substate 'done'",
+                    ],
+                ],
+            )
+
+    def test_a_read_only_run_never_touches_the_checklist(self) -> None:
+        for read_only in ({"status_only": True}, {"dry_run": True}):
+            with self.subTest(**read_only):
+                with tempfile.TemporaryDirectory() as temporary:
+                    provisioner = self.started(
+                        pathlib.Path(temporary),
+                        screen_steps=True,
+                        **read_only,
+                    )
+                    with mock.patch.object(provisioner, "adb_run") as adb_run:
+                        provisioner.screen_finish_steps()
+
+                    adb_run.assert_not_called()
+
+    def test_a_failed_run_ticks_no_step_off(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            errors = io.StringIO()
+            with (
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "provision_portal.py",
+                        "--serial",
+                        "818PGA02P1200D15",
+                        "--log-dir",
+                        temporary,
+                        "--screen-package",
+                        self.PACKAGE,
+                        "--screen-steps",
+                    ],
+                ),
+                mock.patch.object(
+                    PortalProvisioner,
+                    "provision",
+                    side_effect=ProvisionError("the exploit did not land"),
+                ),
+                mock.patch.object(
+                    PortalProvisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess([], 0, ""),
+                ) as adb_run,
+                mock.patch.object(sys, "stderr", errors),
+            ):
+                self.assertEqual(main(), 1)
+
+            self.assertIn("PROVISION_ERROR", errors.getvalue())
+            adb_run.assert_not_called()
+
+    def test_the_verification_restarts_tick_the_one_verification_step(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+            steps: list[str | None] = []
+            countdowns: list[tuple[str, int]] = []
+            boot = ["boot-0"]
+
+            def reboot(step=None, reason="", seconds=SCREEN_COUNTDOWN_SECONDS):
+                steps.append(step)
+                countdowns.append((reason, seconds))
+                before = boot[0]
+                boot[0] = f"boot-{len(steps)}"
+                return (before, boot[0])
+
+            with (
+                mock.patch.object(provisioner, "reboot", side_effect=reboot),
+                mock.patch.object(provisioner, "verify_requested_state"),
+                mock.patch.object(provisioner, "write_state"),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+            ):
+                provisioner.verify_across_two_reboots()
+                self.assertEqual(
+                    steps,
+                    ["Restarting to check the changes stick"] * 2,
+                )
+                self.assertEqual(
+                    countdowns,
+                    [("Checking the changes stick", 10)] * 2,
+                )
+                steps.clear()
+                countdowns.clear()
+                provisioner.verify_across_two_reboots(first_boot=boot[0])
+                self.assertEqual(
+                    steps, ["Restarting to check the changes stick"]
+                )
+                self.assertEqual(
+                    countdowns,
+                    [("Checking the changes stick", 10)],
+                )
+
+    def test_the_verification_restarts_keep_the_short_countdown_when_steps_are_owned(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary), screen_steps=True
+            )
+            countdowns: list[tuple[str, int]] = []
+            boot = ["boot-0"]
+
+            def reboot(step=None, reason="", seconds=SCREEN_COUNTDOWN_SECONDS):
+                countdowns.append((reason, seconds))
+                before = boot[0]
+                boot[0] = f"boot-{len(countdowns)}"
+                return (before, boot[0])
+
+            with (
+                mock.patch.object(provisioner, "reboot", side_effect=reboot),
+                mock.patch.object(provisioner, "verify_requested_state"),
+                mock.patch.object(provisioner, "write_state"),
+                mock.patch.object(sys, "stdout", io.StringIO()),
+            ):
+                provisioner.verify_across_two_reboots()
+
+            self.assertEqual(countdowns, [("", 3), ("", 3)])
+
+    def test_the_clean_boot_before_an_attempt_carries_its_reason_and_countdown(
+        self,
+    ) -> None:
+        cases = (
+            (
+                {"permission_grants": True},
+                "Loading the exploit. The Portal will restart twice.",
+                10,
+            ),
+            ({"ota_prep": True}, "Loading the exploit", 10),
+            ({"permission_grants": True, "screen_steps": True}, "", 3),
+        )
+        for options, expected_reason, expected_seconds in cases:
+            with self.subTest(options=options):
+                with tempfile.TemporaryDirectory() as temporary:
+                    provisioner = self.started(pathlib.Path(temporary), **options)
+                    target = self.corepattern_target()
+                    boot_id = "11111111-1111-1111-1111-111111111111"
+                    output = io.StringIO()
+                    with (
+                        mock.patch.object(provisioner, "connect"),
+                        mock.patch.object(
+                            provisioner, "verify_target", return_value=target
+                        ),
+                        mock.patch.object(
+                            provisioner,
+                            "adb_run",
+                            return_value=subprocess.CompletedProcess(
+                                [], 1, boot_id + "\n"
+                            ),
+                        ),
+                        mock.patch.object(provisioner, "stage"),
+                        mock.patch("provision_portal.build"),
+                        mock.patch.object(
+                            provisioner, "corepattern_exploit", return_value=True
+                        ),
+                        mock.patch.object(provisioner, "write_state"),
+                        mock.patch.object(provisioner, "reboot") as reboot,
+                        mock.patch.object(
+                            provisioner,
+                            "connect_after_reboot",
+                            return_value=boot_id,
+                        ),
+                        mock.patch.object(
+                            provisioner, "verify_across_two_reboots"
+                        ),
+                        mock.patch.dict(os.environ),
+                        mock.patch("provision_portal.time.sleep"),
+                        mock.patch.object(sys, "stdout", output),
+                    ):
+                        os.environ.pop("PORTAL_SKIP_CLEAN_BOOT", None)
+                        reboot.return_value = (boot_id, boot_id)
+                        provisioner.target = target
+                        provisioner.provision()
+
+                reboot.assert_called_once()
+                self.assertEqual(
+                    reboot.call_args.kwargs,
+                    {"reason": expected_reason, "seconds": expected_seconds},
+                )
+
+    def test_the_clean_boot_reason_counts_the_restarts_the_run_makes(self) -> None:
+        cases = (
+            (
+                {"permission_grants": True},
+                "Loading the exploit. The Portal will restart twice.",
+            ),
+            (
+                {"persistent_wireless_adb": True},
+                "Loading the exploit. The Portal will restart three times.",
+            ),
+            ({"ota_prep": True}, "Loading the exploit"),
+        )
+        for options, expected_reason in cases:
+            with self.subTest(options=options):
+                with tempfile.TemporaryDirectory() as temporary:
+                    provisioner = self.started(pathlib.Path(temporary), **options)
+                    self.assertEqual(
+                        provisioner.clean_boot_countdown_reason(), expected_reason
+                    )
+
+    def test_the_address_discovery_retry_restart_carries_its_reason(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary), permission_grants=True, skip_build=True
+            )
+            target = self.address_discovery_target()
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            output = io.StringIO()
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments == ["shell", "cat", "/proc/sys/kernel/random/boot_id"]:
+                    return subprocess.CompletedProcess(arguments, 0, boot_id + "\n")
+                return subprocess.CompletedProcess(arguments, 1, "")
+
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(provisioner, "stage"),
+                mock.patch.object(provisioner, "prepare_exploit_sentinel"),
+                mock.patch.object(provisioner, "uninstall_exploit_sentinel"),
+                mock.patch.object(
+                    provisioner,
+                    "kaslr_base",
+                    side_effect=ProvisionError("the capture did not land"),
+                ),
+                mock.patch.object(provisioner, "reboot") as reboot,
+                mock.patch.dict(os.environ, {"PORTAL_SKIP_CLEAN_BOOT": "1"}),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                reboot.return_value = (boot_id, boot_id)
+                provisioner.target = target
+                with self.assertRaisesRegex(
+                    ProvisionError, "provisioning failed after 1 attempts"
+                ):
+                    provisioner.provision()
+
+            reboot.assert_called_once()
+            self.assertIn(
+                "ADDRESS_DISCOVERY_REBOOT reason=unusable-capture",
+                output.getvalue(),
+            )
+            self.assertEqual(
+                reboot.call_args.kwargs,
+                {"reason": "Reading the kernel addresses again", "seconds": 10},
+            )
+
+    def test_the_pc_scripts_carry_the_same_five_step_names(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        text = tools.read_text(encoding="utf-8")
+        for name in SCREEN_STEPS:
+            self.assertIn(f'"{name}"', text, str(tools))
+        for path in (
+            ROOT.parent / "OpenPortal.ps1",
+            ROOT.parent / "ota-server/Revert-PortalFirmware.ps1",
+        ):
+            if path.is_file():
+                self.assertIn(
+                    "New-ExploitChecklistSteps",
+                    path.read_text(encoding="utf-8"),
+                    str(path),
+                )
+
+    def test_the_revert_screen_names_the_build_it_moves_to(self) -> None:
+        path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not path.is_file():
+            self.skipTest("the OTA revert script is not part of this checkout")
+        finish = re.search(
+            r'Key = "finish";\s+Text = "[^"]+";\s+Detail = "([^"]+)"',
+            path.read_text(encoding="utf-8"),
+        )
+        if not finish:
+            self.fail("the revert script has no finish step")
+        self.assertIn("$script:FirmwareWord", finish.group(1))
+        self.assertNotRegex(finish.group(1), r"\bnew\b")
+
+    def test_the_wait_progress_keeps_the_running_step_own_detail(self) -> None:
+        path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not path.is_file():
+            self.skipTest("the OTA revert script is not part of this checkout")
+        body = re.search(
+            r"function Set-OtaScreenProgress \{(.*?)\n\}",
+            path.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the revert script has no progress function for the wait")
+        self.assertNotIn("$script:OtaWaitDetail", body.group(1))
+        self.assertIn("$script:OtaStepDetail", body.group(1))
+
+    def test_every_provisioner_call_in_the_pc_scripts_names_the_screen(
+        self,
+    ) -> None:
+        for path in (
+            ROOT.parent / "OpenPortal.ps1",
+            ROOT.parent / "ota-server/Revert-PortalFirmware.ps1",
+        ):
+            if not path.is_file():
+                self.skipTest(f"{path} is not part of this checkout")
+            text = path.read_text(encoding="utf-8")
+            calls = text.count("Invoke-Provisioner -PyArgs")
+            self.assertGreater(calls, 0, str(path))
+            self.assertEqual(
+                text.count("--screen-package"), calls, str(path)
+            )
+            ticking = [
+                line
+                for line in text.splitlines()
+                if "--screen-steps" in line
+            ]
+            self.assertEqual(len(ticking), 1, str(path))
+            self.assertIn("--screen-package", ticking[0], str(path))
+
+    def test_the_pc_scripts_tick_only_steps_their_tables_define(self) -> None:
+        for path in (
+            ROOT.parent / "OpenPortal.ps1",
+            ROOT.parent / "ota-server/Revert-PortalFirmware.ps1",
+        ):
+            if not path.is_file():
+                self.skipTest(f"{path} is not part of this checkout")
+            text = path.read_text(encoding="utf-8")
+            defined = self.step_table_keys(text)
+            self.assertTrue(defined, str(path))
+            used = re.findall(r'-Phase (\d+) -Key "([^"]*)"', text)
+            self.assertTrue(used, str(path))
+            for phase, key in used:
+                self.assertIn(key, defined.get(int(phase), set()), str(path))
+
+    def test_the_launcher_puts_the_guard_steps_first(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        built = text.index("New-SetupScreenSteps")
+        shown = text.index("Start-SetupScreen", built)
+        condition = text.find("if ($wanted.ContainsKey(6)) {", built, shown)
+        self.assertNotEqual(condition, -1, str(path))
+        reorder = text.index("$script:SetupScreenSteps = @(", condition)
+        self.assertLess(reorder, shown, str(path))
+        guard = text.index("Where-Object { $_.Phase -eq 6 }", reorder)
+        rest = text.index("Where-Object { $_.Phase -ne 6 }", reorder)
+        self.assertLess(guard, rest, str(path))
+
+    def test_every_checklist_step_has_a_text_and_a_detail(self) -> None:
+        for path in (
+            ROOT.parent / "tools/OpenPortalTools.ps1",
+            ROOT.parent / "OpenPortal.ps1",
+            ROOT.parent / "ota-server/Revert-PortalFirmware.ps1",
+        ):
+            if not path.is_file():
+                self.skipTest(f"{path} is not part of this checkout")
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if not re.search(r'(?<![\w$])Text = "', line):
+                    continue
+                self.assertRegex(
+                    line,
+                    r'(?<![\w$])Detail = (?:"|\$)',
+                    f"{path}: {line.strip()}",
+                )
+
+    def test_the_helper_countdown_carries_a_reason_and_counts_from_the_given_seconds(
+        self,
+    ) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Show-SetupScreenCountdown \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no countdown function")
+        countdown = body.group(1)
+        self.assertRegex(countdown, r"\[int\]\$Seconds = 3")
+        self.assertRegex(
+            countdown, r"for \(\$n = \$Seconds; \$n -ge 1; \$n--\)"
+        )
+        self.assertIn("--es countdown '", countdown)
+        self.assertIn("--es countdownreason '", countdown)
+
+    def test_the_failure_send_keeps_the_title_and_leaves_the_items_alone(
+        self,
+    ) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Show-SetupScreenFailure \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no failure function")
+        failure = body.group(1)
+        self.assertIn("$script:SetupScreenTitle", failure)
+        self.assertIn('"error":', failure)
+        self.assertNotIn("groups", failure)
+        self.assertNotIn("failed", failure)
+        self.assertNotIn("Update-SetupScreen", failure)
+
+    def test_the_item_list_carries_each_steps_own_detail(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Update-SetupScreen \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no state update function")
+        items = re.search(
+            r"\$items = @\(\)(.*?)\$finishedText", body.group(1), re.S
+        )
+        if not items:
+            self.fail("the state update builds no item list")
+        self.assertIn('"detail":', items.group(1))
+        self.assertIn(
+            "ConvertTo-ScreenJsonString $step.Detail", items.group(1)
+        )
+
+    def test_the_state_payload_is_valid_json(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        script = self.screen_harness(
+            """
+# The stubs come after the dot-source, so the real functions are never reached.
+$script:Captured = ''
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $script:Captured = ($AdbArgs -join ' ')
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+$script:SetupScreenLive = $true
+$script:SetupScreenSteps = @(
+    [pscustomobject]@{
+        Phase = 1; Key = 'one'; Text = 'First step'
+        Detail = 'Doing the first thing.'; State = 'active'; Items = @()
+    }
+    [pscustomobject]@{
+        Phase = 2; Key = ''; Text = 'Second phase'
+        Detail = ''; State = 'pending'
+        Items = @(
+            [pscustomobject]@{
+                Key = 'sub'; Text = 'Child step'
+                Detail = 'Doing the child thing.'; State = 'pending'
+            }
+        )
+    }
+)
+Update-SetupScreen
+Write-Output ('COMMAND: ' + $script:Captured)
+"""
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        command = re.search(r"^COMMAND: (.*)$", result.stdout, re.M)
+        if not command:
+            self.fail("the harness sent no state command")
+        payload = re.search(r"--es state '(.*)'$", command.group(1).strip())
+        if not payload:
+            self.fail("the state command carries no payload")
+        state = json.loads(payload.group(1).replace('\\"', '"'))
+        self.assertEqual(state["title"], "Setting up your Portal")
+        self.assertEqual(
+            [group["title"] for group in state["groups"]],
+            ["Phase 1", "Phase 2"],
+        )
+        first = state["groups"][0]["items"][0]
+        self.assertEqual(first["text"], "First step")
+        self.assertEqual(first["state"], "active")
+        self.assertEqual(first["detail"], "Doing the first thing.")
+        self.assertEqual(state["detail"], "Doing the first thing.")
+        child = state["groups"][1]["items"][0]["items"][0]
+        self.assertEqual(child["text"], "Child step")
+        self.assertEqual(child["detail"], "Doing the child thing.")
+
+    def test_a_phase_entry_with_steps_but_no_item_keeps_its_steps(self) -> None:
+        script = self.screen_harness(
+            """
+$catalogue = @(
+    @{ n = 1; label = "Finding the Portal" }
+)
+$wanted = @{ 1 = $true }
+$screenText = @{
+    1 = @{ Steps = @(
+        @{ Key = 'first';  Text = 'Read the build number'; Detail = 'First child.' }
+        @{ Key = 'second'; Text = 'Check the version';     Detail = 'Second child.' }
+    ) }
+}
+$steps = New-SetupScreenSteps -Catalogue $catalogue -Wanted $wanted -ScreenText $screenText
+$phase = $steps[0]
+Write-Output ('PHASE-TEXT: ' + $phase.Text)
+Write-Output ('CHILD-COUNT: ' + $phase.Items.Count)
+Write-Output ('CHILD-TEXTS: ' + ((@($phase.Items | ForEach-Object { $_.Text }) -join ';')))
+$script:Captured = ''
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $script:Captured = ($AdbArgs -join ' ')
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+$script:SetupScreenLive = $true
+$script:SetupScreenSteps = $steps
+Update-SetupScreen
+Write-Output ('COMMAND: ' + $script:Captured)
+"""
+        )
+        result = self.run_screen_powershell(script)
+        state = self.state_payload(result)
+        self.assertIn("PHASE-TEXT: Finding the Portal", result.stdout)
+        self.assertIn("CHILD-COUNT: 2", result.stdout)
+        self.assertIn(
+            "CHILD-TEXTS: Read the build number;Check the version",
+            result.stdout,
+        )
+        self.assertEqual(
+            [group["title"] for group in state["groups"]],
+            ["Finding the Portal"],
+        )
+        item = state["groups"][0]["items"][0]
+        self.assertEqual(item["text"], "Finding the Portal")
+        self.assertEqual(
+            [child["text"] for child in item["items"]],
+            ["Read the build number", "Check the version"],
+        )
+
+    def test_the_group_headings_are_the_short_phase_numbers_the_labels_or_the_given_heading(self) -> None:
+        script = self.screen_harness(
+            """
+$catalogue = @(
+    @{ n = 1; label = "Phase 1 - root exploit + TCP 5555 recovery channel" }
+    @{ n = 2; label = "Giving the Portal a way back in" }
+    @{ n = 6; label = "Phase 6 - block Meta's OTA updates (on-device DNS guard)"; heading = "Blocking Meta's updates first" }
+)
+$wanted = @{ 1 = $true; 2 = $true; 6 = $true }
+$screenText = @{
+    1 = @{ Item = "Getting root access"; Steps = @(
+        @{ Key = 'clean-boot'; Text = 'Starting from a clean boot'; Detail = 'Clean.' }
+        @{ Key = 'verify';     Text = 'Restarting to check the changes stick'; Detail = 'Verify.' }
+    ) }
+    2 = @{ Text = "Pointing the Portal at this PC"; Detail = "Quick." }
+}
+$steps = New-SetupScreenSteps -Catalogue $catalogue -Wanted $wanted -ScreenText $screenText
+foreach ($phase in $steps) { Write-Output ('HEADING: ' + $phase.Heading) }
+$script:Captured = ''
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $script:Captured = ($AdbArgs -join ' ')
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+$script:SetupScreenLive = $true
+$script:SetupScreenSteps = $steps
+Update-SetupScreen
+Write-Output ('COMMAND: ' + $script:Captured)
+"""
+        )
+        result = self.run_screen_powershell(script)
+        state = self.state_payload(result)
+        headings = re.findall(r"^HEADING: (.*)$", result.stdout, re.M)
+        self.assertEqual(
+            headings,
+            [
+                "Phase 1",
+                "Giving the Portal a way back in",
+                "Blocking Meta's updates first",
+            ],
+        )
+        self.assertEqual(
+            [group["title"] for group in state["groups"]], headings
+        )
+
+    def test_the_checklist_functions_tick_and_settle_the_steps(self) -> None:
+        script = self.screen_harness(
+            """
+$catalogue = @(
+    @{ n = 1; label = "Phase 1 - root exploit + TCP 5555 recovery channel" }
+    @{ n = 2; label = "Phase 2 - install the real Google stack (no stub)" }
+    @{ n = 3; label = "Phase 3 - grant the Google apps their signature|privileged permissions" }
+    @{ n = 4; label = "Phase 4 - allow Play Store installs + verify Google Services" }
+)
+$wanted = @{ 1 = $true; 2 = $true; 3 = $true; 4 = $true }
+$screenText = @{
+    1 = @{ Item = "Getting root access"; Steps = @(
+        @{ Key = 'clean-boot'; Text = 'Starting from a clean boot'; Detail = 'Clean.' }
+        @{ Key = 'wireless';   Text = 'Setting up the wireless recovery channel'; Detail = 'Wireless.' }
+        @{ Key = 'verify';     Text = 'Restarting to check the changes stick'; Detail = 'Verify.' }
+    ) }
+    2 = @{ Steps = @(
+        @{ Key = 'framework'; Text = 'Install the Google framework'; Detail = 'Framework.' }
+    ) }
+    3 = @{ Text = "Fixing the app permissions"; Detail = "Text only." }
+    4 = @{ Text = "Allow Meta updates again"; Detail = "Text only." }
+}
+$script:SetupScreenSteps = New-SetupScreenSteps -Catalogue $catalogue -Wanted $wanted -ScreenText $screenText
+
+Start-SetupScreenPhase 1
+Write-Output ('ACTIVE-1: ' + (Get-SetupScreenActiveStep).Text)
+Write-Output ('RUNNING-1: ' + $script:SetupScreenPhase)
+Set-SetupScreenStep -Phase 1 -Key 'wireless' -State 'skipped'
+Set-SetupScreenStep -Phase 1 -Key 'verify' -State 'done'
+Complete-SetupScreenPhase
+$states = (@($script:SetupScreenSteps[0].Items | ForEach-Object { $_.Key + '=' + $_.State }) -join ',')
+Write-Output ('STATES-1: ' + $states)
+Write-Output ('RUNNING-AFTER-1: ' + $script:SetupScreenPhase)
+Write-Output ('ACTIVE-AFTER-1: ' + [bool](Get-SetupScreenActiveStep))
+
+Start-SetupScreenPhase 2
+Write-Output ('ACTIVE-2: ' + (Get-SetupScreenActiveStep).Key)
+Complete-SetupScreenPhase
+Settle-SetupScreenPhase 3
+Start-SetupScreenPhase 3
+Write-Output ('SETTLED-3: ' + $script:SetupScreenSteps[2].State)
+Write-Output ('RUNNING-AFTER-3: ' + $script:SetupScreenPhase)
+Settle-SetupScreenPhase 4 -Skipped
+Write-Output ('SETTLED-4: ' + $script:SetupScreenSteps[3].State)
+Write-Output ('ACTIVE-END: ' + [bool](Get-SetupScreenActiveStep))
+"""
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("ACTIVE-1: Starting from a clean boot", result.stdout)
+        self.assertIn("RUNNING-1: 1", result.stdout)
+        self.assertIn(
+            "STATES-1: clean-boot=done,wireless=skipped,verify=done",
+            result.stdout,
+        )
+        self.assertIn("RUNNING-AFTER-1: 0", result.stdout)
+        self.assertIn("ACTIVE-AFTER-1: False", result.stdout)
+        self.assertIn("ACTIVE-2: framework", result.stdout)
+        self.assertIn("SETTLED-3: done", result.stdout)
+        self.assertIn("RUNNING-AFTER-3: 0", result.stdout)
+        self.assertIn("SETTLED-4: skipped", result.stdout)
+        self.assertIn("ACTIVE-END: False", result.stdout)
+
+    def test_the_exploit_wait_leaves_a_step_running(self) -> None:
+        boot_id = "11111111-1111-1111-1111-111111111111"
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary),
+                persistent_wireless_adb=True,
+                screen_steps=True,
+            )
+            target = self.corepattern_target()
+            output = io.StringIO()
+            seen: list[dict[str, str]] = []
+
+            def substep_states(commands: list[list[str]]) -> dict[str, str]:
+                states: dict[str, str] = {}
+                for command in commands:
+                    text = " ".join(command)
+                    name = re.search(r"--es substep '([^']+)'", text)
+                    state = re.search(r"--es substate '([^']+)'", text)
+                    if name and state:
+                        states[name.group(1)] = state.group(1)
+                return states
+
+            def corepattern_exploit(attempt: int) -> bool:
+                seen.append(substep_states(self.commands(adb)))
+                return True
+
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 1, boot_id + "\n"
+                    ),
+                ) as adb,
+                mock.patch.object(provisioner, "stage"),
+                mock.patch("provision_portal.build"),
+                mock.patch.object(
+                    provisioner,
+                    "install_uid1000_runtime_payload",
+                ),
+                mock.patch.object(
+                    provisioner, "prepare_camera_light_install"
+                ),
+                mock.patch.object(
+                    provisioner, "disable_adb_authorization_timeout"
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "corepattern_exploit",
+                    side_effect=corepattern_exploit,
+                ),
+                mock.patch.object(provisioner, "verify_requested_state"),
+                mock.patch.object(provisioner, "write_state"),
+                mock.patch.object(
+                    provisioner,
+                    "reboot",
+                    return_value=(boot_id, boot_id),
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "connect_after_reboot",
+                    return_value=boot_id,
+                ),
+                mock.patch.object(
+                    provisioner, "verify_across_two_reboots"
+                ),
+                mock.patch.object(provisioner, "push_text_atomic"),
+                mock.patch.dict(os.environ),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                os.environ.pop("PORTAL_SKIP_CLEAN_BOOT", None)
+                provisioner.target = target
+                provisioner.provision()
+
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(
+            seen[0]["Starting from a clean boot"], "done"
+        )
+        self.assertEqual(
+            [name for name, state in seen[0].items() if state == "active"],
+            ["Setting up the wireless recovery channel"],
+        )
+
+    def test_the_revert_screen_leaves_out_the_full_runs_restarts(self) -> None:
+        revert = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not revert.is_file() or not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        # The revert's root phase makes the clean boot only, so its first root-work
+        # step must not promise the restarts the full run makes.
+        self.assertIn(
+            "New-ExploitChecklistSteps -CleanBootOnly",
+            revert.read_text(encoding="utf-8"),
+        )
+        script = self.screen_harness(
+            """
+$full = @(New-ExploitChecklistSteps | Where-Object { $_.Key -eq 'clean-boot' })[0]
+$single = @(New-ExploitChecklistSteps -CleanBootOnly | Where-Object { $_.Key -eq 'clean-boot' })[0]
+Write-Output ('FULL: ' + $full.Detail)
+Write-Output ('SINGLE: ' + $single.Detail)
+"""
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        details = {
+            name: detail.strip()
+            for name, detail in re.findall(
+                r"^(FULL|SINGLE): (.*)$", result.stdout, re.M
+            )
+        }
+        self.assertEqual(
+            details.get("FULL"),
+            "The Portal restarts so the exploit begins fresh. "
+            "Two more restarts follow.",
+        )
+        self.assertEqual(
+            details.get("SINGLE"),
+            "The Portal restarts so the exploit begins fresh.",
+        )
+
+    def test_a_phase_never_turns_a_skipped_step_into_done(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Complete-SetupScreenPhase \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no phase completion function")
+        self.assertIn('-ne "skipped"', body.group(1))
+
+    def test_a_phase_can_be_settled_as_skipped(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Settle-SetupScreenPhase \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no phase settle function")
+        settle = body.group(1)
+        self.assertIn("[switch]$Skipped", settle)
+        self.assertIn('"skipped"', settle)
+        self.assertIn('"done"', settle)
+
+    def test_the_declined_steps_are_marked_skipped(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        for decline, mark in (
+            (
+                r"if \(-not \$doBlock\) \{",
+                r"Settle-SetupScreenPhase 6 -Skipped",
+            ),
+            (
+                r"if \(-not \$doInstall\) \{",
+                r'Set-SetupScreenStep -Phase 5 -Key "install" -State "skipped"',
+            ),
+            (
+                r"if \(-not \$doAllow\) \{",
+                r'Set-SetupScreenStep -Phase 7 -Key "\w+" -State "skipped"',
+            ),
+        ):
+            with self.subTest(decline=decline):
+                branch = re.search(decline + r"(.*?)\n\s*return", text, re.S)
+                if not branch:
+                    self.fail(f"the launcher has no decline path: {decline}")
+                self.assertRegex(branch.group(1), mark, str(path))
+
+    def test_the_needs_internet_dialog_is_asked_for_and_answered(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        text = tools.read_text(encoding="utf-8")
+        self.assertIn("--es dialog needs_internet", text)
+        self.assertIn("--es dialogtoken '", text)
+        self.assertIn("--es dialog none", text)
+        self.assertIn("logcat -d -s PortalSetupScreen:I", text)
+        self.assertIn(
+            "DIALOG_RESULT token=$token action=(settings|cancel)", text
+        )
+        self.assertIn("Test-PortalWifiAddress", text)
+
+    def test_the_needs_internet_dialog_clears_on_the_portal_wifi_address(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Show-PortalNeedsWifi \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no needs-wifi dialog function")
+        dialog = body.group(1)
+        self.assertIn("Test-PortalWifiAddress", dialog)
+        self.assertNotIn("google.com", dialog)
+        self.assertNotIn("packet loss", dialog)
+
+    def test_the_needs_internet_dialog_leaves_the_portal_settings_screen_alone(
+        self,
+    ) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Show-PortalNeedsWifi \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no needs-wifi dialog function")
+        dialog = body.group(1)
+        self.assertIn("Test-PortalSettingsInFront", dialog)
+        # The address is still checked while the question is held back.
+        self.assertIn("Test-PortalWifiAddress", dialog)
+
+    def test_the_needs_internet_dialog_answer_wait_has_a_deadline(self) -> None:
+        dialog = self.needs_wifi_dialog_body()
+        answer_wait = re.search(r"\$answer = \"\"(.*?)\n        \}", dialog, re.S)
+        if not answer_wait:
+            self.fail("the helper has no wait for the answer")
+        wait = answer_wait.group(1)
+        self.assertIn("DIALOG_RESULT token=$token action=(settings|cancel)", wait)
+        self.assertIn("$answerDeadline = (Get-Date).AddSeconds(", wait)
+        timed_out = re.search(
+            r"elseif \(\(Get-Date\) -ge \$answerDeadline\) \{(.*?)\n            \}",
+            wait,
+            re.S,
+        )
+        if not timed_out:
+            self.fail("the answer wait has no deadline branch")
+        self.assertIn("throw", timed_out.group(1))
+        self.assertIn("did not answer the question", timed_out.group(1))
+
+    def test_the_needs_internet_dialog_reports_each_way_it_can_stop(self) -> None:
+        dialog = self.needs_wifi_dialog_body()
+        # Every stop that is not the user's own answer says what went wrong, so the
+        # caller's "join a Wi-Fi network" line is only used for the user's cancel.
+        self.assertIn("could not be put on its screen", dialog)
+        self.assertIn("stopped answering ADB", dialog)
+        self.assertIn("did not answer the question", dialog)
+        self.assertEqual(dialog.count("return $false"), 2)
+        self.assertNotIn("Join a Wi-Fi network on the Portal", dialog)
+
+    def test_the_launcher_asks_for_wifi_before_the_exploit_runs(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        live = text.index("Already at step 1")
+        asked = text.index("Show-PortalNeedsWifi", live)
+        self.assertLess(
+            asked, text.index("Invoke-Provisioner -PyArgs", asked), str(path)
+        )
+
+    def test_the_launcher_phase_one_gate_stops_with_the_network_it_needs(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        gate = re.search(r"if \(-not \(Get-PortalIp\)\) \{(.*?)\n    \}", text, re.S)
+        if not gate:
+            self.fail("the launcher has no phase 1 connection gate")
+        self.assertIn("Show-PortalNeedsWifi", gate.group(1))
+        self.assertIn("Wi-Fi network", gate.group(1))
+        self.assertNotIn("internet", gate.group(1))
+
+    def test_the_launcher_phase_one_gate_says_what_needs_the_wifi_address(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        comment = re.search(
+            r"((?:[ \t]*# .*\n)+)[ \t]*if \(-not \(Get-PortalIp\)\) \{",
+            path.read_text(encoding="utf-8"),
+        )
+        if not comment:
+            self.fail("the launcher has no phase 1 connection gate")
+        note = " ".join(
+            line.strip().lstrip("#").strip()
+            for line in comment.group(1).splitlines()
+        )
+        self.assertIn("recovery channel", note)
+        self.assertIn("the check after the run", note)
+        self.assertNotIn("exploit", note)
+
+    def test_the_revert_never_asks_the_portal_for_internet_before_the_download(
+        self,
+    ) -> None:
+        path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not path.is_file():
+            self.skipTest("the OTA revert script is not part of this checkout")
+        text = path.read_text(encoding="utf-8")
+        # The firmware comes from this PC over the local network, so the run must not
+        # gate the download on the Portal reaching the internet; the redirect check
+        # before the watch proves the Portal can reach the PC that serves it.
+        self.assertNotIn("Show-PortalNeedsInternet", text)
+        self.assertNotIn("Show-PortalNeedsWifi", text)
+        self.assertNotIn("Test-PortalInternet", text)
+        redirect = text.rindex(
+            "Wait-RedirectToPc -Target $pcAddress -TimeoutSeconds 60"
+        )
+        self.assertLess(
+            redirect,
+            text.index("Watch-OtaProgress -FirmwareBytes", redirect),
+            str(path),
+        )
+
+    def test_both_scripts_beat_the_screen_and_stop_the_beat_in_the_finally(
+        self,
+    ) -> None:
+        for path in (
+            ROOT.parent / "OpenPortal.ps1",
+            ROOT.parent / "ota-server/Revert-PortalFirmware.ps1",
+        ):
+            if not path.is_file():
+                self.skipTest(f"{path} is not part of this checkout")
+            text = path.read_text(encoding="utf-8")
+            live = re.search(r"^[ \t]*Start-SetupScreen[ \t]*$", text, re.M)
+            if not live:
+                self.fail(f"{path} never puts the setup screen up")
+            self.assertIn(
+                "Start-SetupScreenHeartbeat", text[live.end() :], str(path)
+            )
+            settled = re.search(r"^finally \{(.*?)^\}", text, re.S | re.M)
+            if not settled:
+                self.fail(f"{path} has no finally block")
+            self.assertIn(
+                "Stop-SetupScreenHeartbeat", settled.group(1), str(path)
+            )
+
+    def test_the_helper_exposes_an_in_process_beat_and_a_stop(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        text = tools.read_text(encoding="utf-8")
+        start = re.search(
+            r"function Start-SetupScreenHeartbeat \{(.*?)^\}",
+            text,
+            re.S | re.M,
+        )
+        stop = re.search(
+            r"function Stop-SetupScreenHeartbeat \{(.*?)^\}",
+            text,
+            re.S | re.M,
+        )
+        if not start or not stop:
+            self.fail("the helper has no heartbeat functions")
+        beat = start.group(1)
+        self.assertIn("[powershell]::Create()", beat)
+        self.assertIn(".BeginInvoke()", beat)
+        self.assertNotIn("Start-Job", beat)
+        self.assertIn("$script:SetupScreenHeartbeat", beat)
+        self.assertIn("$script:SetupScreenLive", beat)
+        self.assertIn("Get-AdbPath", beat)
+        self.assertIn("Get-DeviceArgs", beat)
+        self.assertIn("$script:SetupScreenPackage", beat)
+        self.assertIn("am broadcast", beat)
+        self.assertIn("-a $Package.BEAT", beat)
+        self.assertIn("-n $Package/.BeatReceiver", beat)
+        # The beat is a broadcast, so it never brings the screen to the front.
+        self.assertNotIn("am start", beat)
+        self.assertIn("Start-Sleep -Seconds 5", beat)
+        self.assertIn("| Out-Null", beat)
+        # The first beat goes at once, before the first sleep.
+        self.assertLess(
+            beat.index("am broadcast"), beat.index("Start-Sleep -Seconds 5")
+        )
+        self.assertIn("$script:SetupScreenHeartbeat", stop.group(1))
+        self.assertIn(".Stop()", stop.group(1))
+        self.assertIn(".Dispose()", stop.group(1))
+
+    def test_the_finished_screen_takes_the_beat_down_before_it_goes_away(
+        self,
+    ) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Complete-SetupScreen \{(.*?)^\}",
+            tools.read_text(encoding="utf-8"),
+            re.S | re.M,
+        )
+        if not body:
+            self.fail("the helper has no screen completion function")
+        complete = body.group(1)
+        self.assertIn("Stop-SetupScreenHeartbeat", complete)
+        self.assertLess(
+            complete.index("Stop-SetupScreenHeartbeat"),
+            complete.index("uninstall"),
+        )
+
+    @staticmethod
+    def step_table_keys(text: str) -> dict[int, set[str]]:
+        defined: dict[int, set[str]] = {}
+        phase: int | None = None
+        for line in text.splitlines():
+            start = re.match(
+                r'\s*(\d+) = @\{ (?:Item = "[^"]*"; )?Steps = @\(', line
+            )
+            if start:
+                phase = int(start.group(1))
+                defined[phase] = set()
+                continue
+            if phase is None:
+                continue
+            if re.match(r"\s*\) \}", line):
+                phase = None
+                continue
+            defined[phase].update(re.findall(r'Key = "([^"]+)"', line))
+        return defined
 
 
 if __name__ == "__main__":

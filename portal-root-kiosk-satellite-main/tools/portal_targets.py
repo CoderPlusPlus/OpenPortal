@@ -13,10 +13,11 @@ class PortalTarget:
     device: str
     fingerprint: str
     kernel: str
-    preload_name: str
-    make_target: str
-    kaslr_pc_offsets: tuple[int, ...]
-    debloat_component_profile: str
+    root_route: str = "ghostlock"
+    preload_name: str = ""
+    make_target: str = ""
+    kaslr_pc_offsets: tuple[int, ...] = ()
+    debloat_component_profile: str = ""
     product_models: tuple[str, ...] = ()
     stack_route: str = "sendmmsg"
     memstart_strategy: str = "bugreport"
@@ -35,6 +36,7 @@ class PortalTarget:
     reclaim_pairs: int = 64
     reclaim_sends: int = 64
     exploit_timeout_seconds: int = 300
+    corepattern_timeout_seconds: int = 0
     post_scheduler_timeout_seconds: int = 0
     break_owner_chain: bool = True
     post_root_timeout_seconds: int = 0
@@ -222,22 +224,9 @@ TARGETS = (
             "1041515800015050:user/prod-keys"
         ),
         kernel="4.4.153+",
-        preload_name="preload-portal-aloha-1041515800015050.so",
-        make_target="portal-aloha-1041515800015050",
-        kaslr_pc_offsets=(0x3354,),
+        root_route="corepattern",
         debloat_component_profile="portal-plus-aloha-safe-v1",
         product_models=("Portal+",),
-        stack_route="ptrace",
-        bundled_simpleperf=True,
-        route_delay_usec=0,
-        proc_uid_sentinel="app",
-        kgsl_reclaim=True,
-        kgsl_reclaim_allocations=8192,
-        kgsl_reclaim_retry_allocations=4096,
-        mm_recycle_slabs=40,
-        mm_recycle_retry_slabs=20,
-        reclaim_pairs=256,
-        reclaim_sends=256,
         uid1000_host_package="com.facebook.alohasdk.virtualcameramanager",
         uid1000_host_label="virtualcameramanager",
         buffer_root_staged_sources=True,
@@ -263,6 +252,46 @@ TARGETS = (
         ),
         presence_full_sensor_width=4032.0,
         ota_packages=("com.facebook.aloha.otaui",),
+        corepattern_timeout_seconds=900,
+    ),
+    PortalTarget(
+        key="portal-plus-aloha-1041552900018050",
+        model="Meta Portal+ (1st generation)",
+        device="aloha",
+        fingerprint=(
+            "Facebook/aloha_prod/aloha:9/PKQ1.191202.001/"
+            "1041552900018050:user/prod-keys"
+        ),
+        kernel="4.4.153+",
+        root_route="corepattern",
+        debloat_component_profile="portal-plus-aloha-safe-v1",
+        product_models=("Portal+",),
+        uid1000_host_package="com.facebook.alohasdk.virtualcameramanager",
+        uid1000_host_label="virtualcameramanager",
+        buffer_root_staged_sources=True,
+        uid1000_data_directory="/data/misc/adb/portal-uid1000",
+        uid1000_helper_make_target="aloha",
+        uid1000_helper_artifact="portal-camera-led-watch-aloha",
+        uid1000_hook_artifact="portal-uid1000-hook-aloha.bin",
+        uid1000_embedded_helper=True,
+        uid1000_installer_credentials=True,
+        audio_java_fallback=True,
+        audio_installer_credentials=True,
+        device_owner_system_credentials=True,
+        ota_installer_credentials=True,
+        meta_accounts_system_credentials=True,
+        meta_accounts_skip_force_stop=True,
+        meta_accounts_package_bootstrap=True,
+        shell_root_package_actions=True,
+        presence_installer_credentials=True,
+        presence_runtime_keys=(
+            "enable_cv_background_detector_v2",
+            "enable_hardware_cropping",
+            "enable_liveness_metric",
+        ),
+        presence_full_sensor_width=4032.0,
+        ota_packages=("com.facebook.aloha.otaui",),
+        corepattern_timeout_seconds=900,
     ),
     PortalTarget(
         key="portal-10-aloha-1041515800015050",
@@ -273,21 +302,9 @@ TARGETS = (
             "1041515800015050:user/prod-keys"
         ),
         kernel="4.4.153+",
-        preload_name="preload-portal-aloha-1041515800015050.so",
-        make_target="portal-aloha-1041515800015050",
-        kaslr_pc_offsets=(0x3354,),
+        root_route="corepattern",
         debloat_component_profile="full",
         product_models=("Portal",),
-        stack_route="ptrace",
-        bundled_simpleperf=True,
-        route_delay_usec=0,
-        proc_uid_sentinel="app",
-        kgsl_reclaim=True,
-        kgsl_reclaim_allocations=8192,
-        mm_recycle_slabs=40,
-        kiosk_permission_settle_seconds=30,
-        reclaim_pairs=256,
-        reclaim_sends=256,
         uid1000_host_package="com.facebook.alohasdk.virtualcameramanager",
         uid1000_host_label="virtualcameramanager",
         buffer_root_staged_sources=True,
@@ -304,7 +321,7 @@ TARGETS = (
         meta_accounts_system_credentials=True,
         meta_accounts_skip_force_stop=True,
         meta_accounts_package_bootstrap=True,
-        exploit_timeout_seconds=180,
+        kiosk_permission_settle_seconds=30,
         shell_root_package_actions=True,
         presence_installer_credentials=True,
         presence_runtime_keys=(
@@ -314,6 +331,47 @@ TARGETS = (
         ),
         presence_full_sensor_width=4032.0,
         ota_packages=("com.facebook.aloha.otaui",),
+        corepattern_timeout_seconds=900,
+    ),
+    PortalTarget(
+        key="portal-10-aloha-1041552900018050",
+        model="Meta Portal 10-inch (1st generation)",
+        device="aloha",
+        fingerprint=(
+            "Facebook/aloha_prod/aloha:9/PKQ1.191202.001/"
+            "1041552900018050:user/prod-keys"
+        ),
+        kernel="4.4.153+",
+        root_route="corepattern",
+        debloat_component_profile="full",
+        product_models=("Portal",),
+        uid1000_host_package="com.facebook.alohasdk.virtualcameramanager",
+        uid1000_host_label="virtualcameramanager",
+        buffer_root_staged_sources=True,
+        uid1000_data_directory="/data/misc/adb/portal-uid1000",
+        uid1000_helper_make_target="aloha",
+        uid1000_helper_artifact="portal-camera-led-watch-aloha",
+        uid1000_hook_artifact="portal-uid1000-hook-aloha.bin",
+        uid1000_embedded_helper=True,
+        uid1000_installer_credentials=True,
+        audio_java_fallback=True,
+        audio_installer_credentials=True,
+        device_owner_system_credentials=True,
+        ota_installer_credentials=True,
+        meta_accounts_system_credentials=True,
+        meta_accounts_skip_force_stop=True,
+        meta_accounts_package_bootstrap=True,
+        kiosk_permission_settle_seconds=30,
+        shell_root_package_actions=True,
+        presence_installer_credentials=True,
+        presence_runtime_keys=(
+            "enable_cv_background_detector_v2",
+            "enable_hardware_cropping",
+            "enable_liveness_metric",
+        ),
+        presence_full_sensor_width=4032.0,
+        ota_packages=("com.facebook.aloha.otaui",),
+        corepattern_timeout_seconds=900,
     ),
     PortalTarget(
         key="portal-tv-ripley-2041515800015050",

@@ -146,6 +146,65 @@ REMOTE_WIPE_COMPONENTS = (
     "com.facebook.alohaservices.deviceadmin/"
     "com.facebook.aloha.system.deviceadmin.remotewipe.RemoteWipeReceiver",
 )
+COREPATTERN_EXPLOIT_LOCAL = ROOT / "exploit-corepattern/build/portal-exploit"
+COREPATTERN_PACKAGES_LOCAL = ROOT / "exploit-corepattern/build/portal-packages"
+COREPATTERN_EXPLOIT_REMOTE = "/data/local/tmp/portal-exploit"
+COREPATTERN_PACKAGES_REMOTE = "/data/local/tmp/portal-packages"
+COREPATTERN_PACKAGES_WARM_REMOTE = "/data/local/tmp/portal-packages.warm"
+COREPATTERN_ADB_BOOT_LOCAL = ROOT / "exploit-corepattern/build/portal-adb-boot"
+COREPATTERN_ADB_BOOT_REMOTE = "/data/local/tmp/portal-adb-boot"
+COREPATTERN_ADB_BOOT_WARM_REMOTE = "/data/local/tmp/portal-adb-boot.warm"
+COREPATTERN_OTA_FLIP_LOCAL = ROOT / "exploit-corepattern/build/ota-flip"
+COREPATTERN_OTA_FLIP_REMOTE = "/data/local/tmp/ota-flip"
+COREPATTERN_OTA_FLIP_WARM_REMOTE = "/data/local/tmp/ota-flip.warm"
+COREPATTERN_UE_FLIP_LOCAL = ROOT / "exploit-corepattern/build/ue-flip"
+COREPATTERN_UE_FLIP_REMOTE = "/data/local/tmp/ue-flip"
+COREPATTERN_UE_FLIP_WARM_REMOTE = "/data/local/tmp/ue-flip.warm"
+# The helper's kernel context cannot reach the activity service, so the trigger
+# switches to the shell context while keeping uid 0.
+COREPATTERN_OTA_BROADCAST = (
+    "/system/bin/runcon u:r:shell:s0 /system/bin/am broadcast -a "
+    "com.facebook.aloha.adb.OTA_CHECK_FOR_UPDATE -n "
+    "com.facebook.alohaapps.settings/"
+    "com.facebook.aloha.system.settings.adb.OtaIntentReceiver"
+)
+COREPATTERN_HELPER_REMOTE = "/data/local/tmp/portal-helper"
+COREPATTERN_HELPER_LOG_REMOTE = "/data/local/tmp/portal-helper.log"
+COREPATTERN_ARM_LOG_REMOTE = "/data/local/tmp/portal-arm.log"
+# portal-packages replaces packages.xml through a staged copy and keeps its pristine
+# snapshot, so the backup file is touched (never recreated) and the staging files are
+# made fresh for each attempt. portal-adb-boot stages the property store the same way.
+COREPATTERN_PACKAGES_BACKUP_REMOTE = "/data/local/tmp/portal-packages.bak"
+COREPATTERN_PACKAGES_BACKUP_STAGE_REMOTE = "/data/local/tmp/portal-packages.bak.tmp"
+COREPATTERN_PACKAGES_STAGE_REMOTE = "/data/local/tmp/portal-packages.new"
+COREPATTERN_PROPERTY_STAGE_REMOTE = "/data/local/tmp/portal-properties.new"
+COREPATTERN_PACKAGES_DUMP_REMOTE = "/data/local/tmp/portal-packages.dump"
+# This exact exploit line marks the stage 5 writes as landed, just before the child crash.
+COREPATTERN_ARMED_MARKER = "[+] stage 5: /sys/fs/selinux/enforce reads '0'"
+COREPATTERN_POLL_SECONDS = 3
+# Privileged actions the corepattern route has not ported; the GhostLock route still runs them.
+COREPATTERN_UNPORTED_ACTIONS = (
+    "audio",
+    "restore_audio",
+    "device_owner",
+    "disable_updates",
+    "enable_updates",
+    "debloat",
+    "restore_bloat",
+    "block_remote_wipe",
+    "restore_remote_wipe",
+    "remove_meta_accounts",
+    "optimize_presence",
+    "restore_presence_profile",
+    "presence_fps_cap",
+    "restore_presence_fps",
+    "shizuku",
+    "remove_shizuku",
+    "disable_camera_light",
+    "restore_camera_light",
+)
+# Actions that exist only on the corepattern route; the GhostLock route cannot run them.
+GHOSTLOCK_UNSUPPORTED_ACTIONS = ("ota_prep",)
 PACKAGE_STATE_SETTLE_SECONDS = 15
 DEBLOAT_PACKAGES = (
     "com.facebook.aloha.analytics",
@@ -235,6 +294,22 @@ UID1000_RUNTIME_PACKAGE = "dev.portal.uid1000runtime"
 UID1000_RUNTIME_APK_LOCAL = (
     ROOT / "uid1000-helper/build/portal-uid1000-runtime.apk"
 )
+# The Portal's checklist app (the OpenPortal setup screen). --screen-package names
+# the app to drive, and the app matches these step texts exactly.
+SCREEN_ACTIVITY = ".SetupActivity"
+SCREEN_STEP_CLEAN_BOOT = "Starting from a clean boot"
+SCREEN_STEP_WIRELESS_ADB = "Setting up the wireless recovery channel"
+SCREEN_STEP_ADB_FRAMEWORK = "Keeping ADB alive across restarts"
+SCREEN_STEP_APPLY_RESTART = "Restarting to apply the changes"
+SCREEN_STEP_VERIFY_RESTART = "Restarting to check the changes stick"
+SCREEN_STEPS = (
+    SCREEN_STEP_CLEAN_BOOT,
+    SCREEN_STEP_WIRELESS_ADB,
+    SCREEN_STEP_ADB_FRAMEWORK,
+    SCREEN_STEP_APPLY_RESTART,
+    SCREEN_STEP_VERIFY_RESTART,
+)
+SCREEN_COUNTDOWN_SECONDS = 3
 
 
 class ProvisionError(RuntimeError):
@@ -317,6 +392,9 @@ class PortalProvisioner:
         permission_grant_remove_host_pastsigs: bool = False,
         permission_grants_dump: bool = False,
         permission_grants_restore: bool = False,
+        ota_prep: bool = False,
+        screen_package: str | None = None,
+        screen_steps: bool = False,
     ):
         self.serial = serial
         self.attempts = attempts
@@ -395,6 +473,11 @@ class PortalProvisioner:
         )
         self.permission_grants_dump = permission_grants_dump
         self.permission_grants_restore = permission_grants_restore
+        self.ota_prep = ota_prep
+        self.screen_package = screen_package
+        self.screen_steps = screen_steps
+        self.screen_steps_done: set[str] = set()
+        self.cleanup_reboot_started = False
         self.adb = ["adb", "-s", serial]
         # adb connects a host with no port on its default 5555, so ip:port, a
         # bare IP address and a dotted hostname all need connect and disconnect.
@@ -585,6 +668,23 @@ class PortalProvisioner:
             and not self.adb_framework_boot_configured
         )
 
+    # Runs that keep the wireless and framework bootstraps in their own phases
+    # instead of one pass: a later action, or the wireless-only first half.
+    def later_bootstrap_action_requested(self) -> bool:
+        return bool(
+            self.wireless_adb_only
+            or self.ota_prep
+            or self.audio
+            or self.device_owner
+            or self.disable_updates
+            or self.remove_meta_accounts
+            or self.debloat
+            or self.block_remote_wipe
+            or self.optimize_presence
+            or self.presence_fps_cap is not None
+            or self.permission_grants
+        )
+
     def adb_framework_boot_preflight(self) -> bool:
         configured = self.adb_run(
             ["shell", "test", "-f", ADB_FRAMEWORK_BOOT_INSTALLED_REMOTE],
@@ -687,6 +787,8 @@ class PortalProvisioner:
             except ProvisionError:
                 pass
         deadline = time.monotonic() + wait_seconds
+        started = time.monotonic()
+        server_reset_done = False
         while time.monotonic() < deadline:
             try:
                 if self._serial_is_explicit_tcp:
@@ -699,21 +801,221 @@ class PortalProvisioner:
                     return
             except ProvisionError:
                 pass
+            # A stuck adb server can hide a device that is already back; one
+            # server restart usually rediscovers it.
+            if not server_reset_done and time.monotonic() - started > 90:
+                server_reset_done = True
+                for reset_args in (["kill-server"], ["start-server"]):
+                    try:
+                        self.run(["adb", *reset_args], timeout=30)
+                    except ProvisionError:
+                        pass
             time.sleep(3)
-        raise ProvisionError(f"{self.serial} did not reconnect after {wait_seconds}s")
+        raise ProvisionError(
+            f"{self.serial} did not reconnect after {wait_seconds}s; "
+            "ADB did not return. If WIRELESS_ADB_OK has not appeared yet, "
+            "enable ADB in the Portal Debug menu and run "
+            "`adb -d tcpip 5555`, then rerun the same provisioner command"
+        )
 
-    def reboot(self) -> tuple[str, str]:
+    def screen_send(self, extras: str = "") -> None:
+        """Start the checklist app with extras; a failure is reported and ignored."""
+        if not self.screen_package:
+            return
+        command = f"am start -n {self.screen_package}/{SCREEN_ACTIVITY}"
+        if extras:
+            command = f"{command} {extras}"
+        try:
+            result = self.adb_run(["shell", command], timeout=20)
+        except ProvisionError as exc:
+            print(f"SCREEN_UPDATE_FAILED {command}: {exc}", flush=True)
+            return
+        if result.returncode != 0:
+            print(
+                f"SCREEN_UPDATE_FAILED {command}: {result.stdout.strip()}",
+                flush=True,
+            )
+
+    def screen_step(self, name: str, state: str) -> None:
+        """Set one of the root work's five checklist steps; only the run that owns them ticks."""
+        if not self.screen_steps:
+            return
+        if state == "done":
+            self.screen_steps_done.add(name)
+        self.screen_send(f"--es substep '{name}' --es substate '{state}'")
+
+    def screen_show(self) -> None:
+        """Show the checklist again, without waiting for the boot broadcast."""
+        self.screen_send()
+
+    def screen_countdown(
+        self, reason: str = "", seconds: int = SCREEN_COUNTDOWN_SECONDS
+    ) -> None:
+        """Count the Portal down to a restart this run is about to make."""
+        if not self.screen_package:
+            return
+        for remaining in range(seconds, 0, -1):
+            text = f"Rebooting in {remaining}..."
+            print(text, flush=True)
+            extras = f"--es countdown '{text}'"
+            if reason:
+                extras = f"{extras} --es countdownreason '{reason}'"
+            self.screen_send(extras)
+            time.sleep(1)
+
+    def screen_finish_steps(self) -> None:
+        """Finish the steps the run never reached, so none is left waiting.
+
+        Only a run that worked calls this. A run that failed leaves its step as
+        it was, so the script that started it can mark that step failed and put
+        the reason on the screen.
+        """
+        if self.status_only or self.dry_run:
+            # A read-only run never touched the checklist.
+            return
+        for name in SCREEN_STEPS:
+            if name not in self.screen_steps_done:
+                self.screen_step(name, "done")
+
+    def clean_boot_countdown_reason(self) -> str:
+        """Say why the run makes the clean boot, and how many restarts the run makes."""
+        if self.ota_prep:
+            return "Loading the exploit"
+        if self.permission_grants:
+            return "Loading the exploit. The Portal will restart twice."
+        return "Loading the exploit. The Portal will restart three times."
+
+    def clean_boot_countdown(self) -> tuple[str, int]:
+        """The reason and seconds the attempt's clean boot counts down with.
+
+        A run that owns the checklist names the clean boot as one of its own
+        steps, so it carries no reason line and uses the short count.
+        """
+        reason = "" if self.screen_steps else self.clean_boot_countdown_reason()
+        seconds = SCREEN_COUNTDOWN_SECONDS if self.screen_steps else 10
+        return reason, seconds
+
+    def reboot_device(
+        self,
+        reason: str = "",
+        seconds: int = SCREEN_COUNTDOWN_SECONDS,
+        down_wait_seconds: float = 30.0,
+        down_attempts: int = 3,
+    ) -> None:
+        """Restart the Portal, counting it down first and sending the command again if it stays up."""
+        self.screen_countdown(reason=reason, seconds=seconds)
+        before_boot_id = self.boot_id_or_empty()
+        for attempt in range(1, down_attempts + 1):
+            command_reached_portal = False
+            try:
+                result = self.adb_run(["reboot"], timeout=8)
+                command_reached_portal = result.returncode == 0
+            except ProvisionError:
+                # adbd can disappear before acknowledging a successful reboot.
+                pass
+            if self.wait_for_portal_down(
+                before_boot_id, down_wait_seconds, command_reached_portal
+            ):
+                return
+            if attempt < down_attempts:
+                print(
+                    f"REBOOT_RETRY attempt={attempt} "
+                    f"boot_id={before_boot_id or 'unknown'} "
+                    "the Portal did not restart; sending the command again",
+                    flush=True,
+                )
+        raise ProvisionError(
+            "The Portal did not restart: the restart command did not reach it. "
+            "Hold the Portal's power button to shut it down, then turn it back "
+            "on, and run this script again."
+        )
+
+    def boot_id_or_empty(self) -> str:
+        """Read the boot id, or return an empty string when it cannot be read."""
+        try:
+            result = self.adb_run(
+                ["shell", "cat", "/proc/sys/kernel/random/boot_id"], timeout=5
+            )
+        except ProvisionError:
+            return ""
+        value = result.stdout.strip()
+        if result.returncode == 0 and re.fullmatch(r"[0-9a-fA-F-]{36}", value):
+            return value
+        return ""
+
+    def wait_for_portal_down(
+        self,
+        before_boot_id: str,
+        wait_seconds: float,
+        command_reached_portal: bool,
+    ) -> bool:
+        """Wait for the Portal to stop answering ADB or to report a new boot id.
+
+        A restart the Portal accepted shows up as ADB going quiet, so the caller
+        is told straight away. When the command never reached the Portal, a
+        quiet link proves nothing, so the wait reconnects an explicit TCP link
+        and keeps watching until the Portal answers again: the same boot id
+        means it never restarted. A link that stays quiet for the whole wait, or
+        that leaves no boot id to compare against, still counts as a restart.
+        """
+        deadline = time.monotonic() + wait_seconds
+        while True:
+            portal_answers = False
+            try:
+                state = self.adb_run(["get-state"], timeout=5)
+                portal_answers = (
+                    state.returncode == 0 and state.stdout.strip() == "device"
+                )
+            except ProvisionError:
+                pass
+            if not portal_answers:
+                if (
+                    command_reached_portal
+                    or not before_boot_id
+                    or time.monotonic() >= deadline
+                ):
+                    return True
+                if self._serial_is_explicit_tcp:
+                    try:
+                        self.run(["adb", "connect", self.serial], timeout=5)
+                    except ProvisionError:
+                        pass
+                time.sleep(1)
+                continue
+            observed_boot_id = self.boot_id_or_empty()
+            if (
+                before_boot_id
+                and observed_boot_id
+                and observed_boot_id != before_boot_id
+            ):
+                return True
+            if (
+                not command_reached_portal
+                and observed_boot_id
+                and observed_boot_id == before_boot_id
+            ):
+                return False
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(1)
+
+    def reboot(
+        self,
+        step: str | None = None,
+        reason: str = "",
+        seconds: int = SCREEN_COUNTDOWN_SECONDS,
+    ) -> tuple[str, str]:
         before = self.adb_run(
             ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
             timeout=5,
             check=True,
         ).stdout.strip()
-        try:
-            self.adb_run(["reboot"], timeout=8)
-        except ProvisionError:
-            # adbd can disappear before acknowledging a successful reboot.
-            pass
+        if step:
+            self.screen_step(step, "active")
+        self.reboot_device(reason=reason, seconds=seconds)
         after = self.connect_after_reboot(before)
+        if step:
+            self.screen_step(step, "done")
         return before, after
 
     def connect_after_reboot(self, before: str, wait_seconds: int = 600) -> str:
@@ -723,6 +1025,8 @@ class PortalProvisioner:
             except ProvisionError:
                 pass
         deadline = time.monotonic() + wait_seconds
+        started = time.monotonic()
+        server_reset_done = False
         last_boot_id = ""
         while time.monotonic() < deadline:
             try:
@@ -765,9 +1069,23 @@ class PortalProvisioner:
                         ):
                             time.sleep(3)
                             continue
+                    self.screen_show()
                     return last_boot_id
             except ProvisionError:
                 pass
+            # A stuck adb server can hide a device that is already back; one
+            # server restart usually rediscovers it.
+            if (
+                not server_reset_done
+                and not last_boot_id
+                and time.monotonic() - started > 90
+            ):
+                server_reset_done = True
+                for reset_args in (["kill-server"], ["start-server"]):
+                    try:
+                        self.run(["adb", *reset_args], timeout=30)
+                    except ProvisionError:
+                        pass
             time.sleep(3)
         adb_hint = ""
         if not last_boot_id:
@@ -778,7 +1096,9 @@ class PortalProvisioner:
             )
         raise ProvisionError(
             f"{self.serial} did not complete a new boot after {before}; "
-            f"last valid boot ID was {last_boot_id!r}{adb_hint}"
+            f"last valid boot ID was {last_boot_id!r}{adb_hint}. If the restart "
+            "command did not reach the Portal, hold the Portal's power button to "
+            "shut it down, then turn it back on, and run this script again."
         )
 
     def verify_target(self, require_supported: bool = True) -> PortalTarget | None:
@@ -815,7 +1135,16 @@ class PortalProvisioner:
     def stage(self) -> None:
         if self.target is None:
             raise ProvisionError("target must be selected before staging")
-        files = [(self.target.preload_path(ROOT), PRELOAD_REMOTE)]
+        if self.target.root_route == "corepattern":
+            files = [
+                (COREPATTERN_EXPLOIT_LOCAL, COREPATTERN_EXPLOIT_REMOTE),
+                (COREPATTERN_PACKAGES_LOCAL, COREPATTERN_PACKAGES_REMOTE),
+                (COREPATTERN_ADB_BOOT_LOCAL, COREPATTERN_ADB_BOOT_REMOTE),
+                (COREPATTERN_OTA_FLIP_LOCAL, COREPATTERN_OTA_FLIP_REMOTE),
+                (COREPATTERN_UE_FLIP_LOCAL, COREPATTERN_UE_FLIP_REMOTE),
+            ]
+        else:
+            files = [(self.target.preload_path(ROOT), PRELOAD_REMOTE)]
         if self.audio and not self.audio_already_configured:
             helper = (
                 HELPER_JAVA_LOCAL
@@ -853,7 +1182,16 @@ class PortalProvisioner:
                 else "0755"
             )
             self.adb_run(["shell", "chmod", mode, remote], timeout=5, check=True)
-        staged = f"preload={PRELOAD_REMOTE}"
+        if self.target.root_route == "corepattern":
+            staged = (
+                f"corepattern_exploit={COREPATTERN_EXPLOIT_REMOTE} "
+                f"corepattern_packages={COREPATTERN_PACKAGES_REMOTE} "
+                f"corepattern_adb_boot={COREPATTERN_ADB_BOOT_REMOTE} "
+                f"corepattern_ota_flip={COREPATTERN_OTA_FLIP_REMOTE} "
+                f"corepattern_ue_flip={COREPATTERN_UE_FLIP_REMOTE}"
+            )
+        else:
+            staged = f"preload={PRELOAD_REMOTE}"
         if self.audio and not self.audio_already_configured:
             staged += f" helper={HELPER_REMOTE}"
         if AUDIO_CTL_REMOTE in {remote for _, remote in files}:
@@ -903,6 +1241,7 @@ class PortalProvisioner:
             "disable_camera_light",
             "restore_camera_light",
             "permission_grants",
+            "ota_prep",
         ):
             if getattr(self, name):
                 actions[name] = True
@@ -917,7 +1256,18 @@ class PortalProvisioner:
     def selected_artifact_hashes(self) -> dict[str, str]:
         candidates = [pathlib.Path(__file__).resolve(), ROOT / "tools/portal_targets.py"]
         if self.target:
-            candidates.append(self.target.preload_path(ROOT))
+            if self.target.root_route == "corepattern":
+                candidates.extend(
+                    (
+                        COREPATTERN_EXPLOIT_LOCAL,
+                        COREPATTERN_PACKAGES_LOCAL,
+                        COREPATTERN_ADB_BOOT_LOCAL,
+                        COREPATTERN_OTA_FLIP_LOCAL,
+                        COREPATTERN_UE_FLIP_LOCAL,
+                    )
+                )
+            else:
+                candidates.append(self.target.preload_path(ROOT))
         if self.privileged_requested() and self.uses_exploit_sentinel():
             candidates.append(EXPLOIT_SENTINEL_LOCAL)
         if self.audio:
@@ -1689,11 +2039,65 @@ class PortalProvisioner:
                 self.disable_camera_light,
                 self.restore_camera_light,
                 self.permission_grants,
+                self.ota_prep,
                 self.system_theme_uid1000_action_requested(),
             )
         )
 
+    def uses_corepattern_route(self) -> bool:
+        return self.target is not None and self.target.root_route == "corepattern"
+
+    def corepattern_unsupported_actions(self) -> list[str]:
+        if not self.uses_corepattern_route():
+            return []
+        requested = set(self.requested_actions())
+        unsupported = [
+            name for name in COREPATTERN_UNPORTED_ACTIONS if name in requested
+        ]
+        if (
+            "system_theme_control" in requested
+            and self.system_theme_uid1000_action_requested()
+        ):
+            unsupported.append("system_theme_control")
+        return unsupported
+
+    def ghostlock_unsupported_actions(self) -> list[str]:
+        if self.target is None or self.target.root_route == "corepattern":
+            return []
+        requested = set(self.requested_actions())
+        return [
+            name for name in GHOSTLOCK_UNSUPPORTED_ACTIONS if name in requested
+        ]
+
+    def corepattern_unsupported_state_actions(
+        self, state: dict[str, object]
+    ) -> list[str]:
+        if not self.uses_corepattern_route():
+            return []
+        pending = state.get("actions")
+        if not isinstance(pending, dict):
+            return []
+        return [
+            name for name in COREPATTERN_UNPORTED_ACTIONS if name in pending
+        ]
+
+    def ensure_route_actions_supported(self) -> None:
+        unsupported = self.corepattern_unsupported_actions()
+        if unsupported:
+            raise ProvisionError(
+                "not supported on the corepattern root route yet: "
+                + ", ".join(unsupported)
+            )
+        unsupported = self.ghostlock_unsupported_actions()
+        if unsupported:
+            raise ProvisionError(
+                "not supported on the GhostLock root route: "
+                + ", ".join(unsupported)
+            )
+
     def uses_exploit_sentinel(self) -> bool:
+        if self.uses_corepattern_route():
+            return False
         return self.target is None or self.target.proc_uid_sentinel != "thread"
 
     def dry_run_report(self, status: dict[str, object]) -> None:
@@ -1763,7 +2167,18 @@ class PortalProvisioner:
         }
         required_outputs = []
         if self.target and self.privileged_requested():
-            required_outputs.append(str(self.target.preload_path(ROOT)))
+            if self.target.root_route == "corepattern":
+                required_outputs.extend(
+                    (
+                        str(COREPATTERN_EXPLOIT_LOCAL),
+                        str(COREPATTERN_PACKAGES_LOCAL),
+                        str(COREPATTERN_ADB_BOOT_LOCAL),
+                        str(COREPATTERN_OTA_FLIP_LOCAL),
+                        str(COREPATTERN_UE_FLIP_LOCAL),
+                    )
+                )
+            else:
+                required_outputs.append(str(self.target.preload_path(ROOT)))
         if self.privileged_requested() and self.uses_exploit_sentinel():
             required_outputs.append(str(EXPLOIT_SENTINEL_LOCAL))
         if self.audio:
@@ -1784,6 +2199,11 @@ class PortalProvisioner:
             "actions": actions,
             "current": current,
             "requires_exploit": self.privileged_requested(),
+            "root_route": self.target.root_route if self.target else None,
+            "unsupported_route_actions": (
+                self.corepattern_unsupported_actions()
+                + self.ghostlock_unsupported_actions()
+            ),
             "minimum_reboots": (
                 3
                 if self.privileged_requested()
@@ -3357,6 +3777,13 @@ class PortalProvisioner:
 
     def recover_actions(self) -> bool:
         state = self.read_state()
+        if state is not None:
+            unsupported = self.corepattern_unsupported_state_actions(state)
+            if unsupported:
+                raise ProvisionError(
+                    "not supported on the corepattern root route yet: "
+                    + ", ".join(unsupported)
+                )
         self.adb_run(
             [
                 "shell",
@@ -3416,6 +3843,8 @@ class PortalProvisioner:
             "remove_shizuku",
             "disable_camera_light",
             "restore_camera_light",
+            "permission_grants",
+            "ota_prep",
             "system_theme_control",
         }
         for name, value in actions.items():
@@ -4916,16 +5345,539 @@ class PortalProvisioner:
                 f"INSTALL_ATTEMPT_RESULT attempt={attempt} "
                 f"success={int(success)} early_failure={int(failed)}"
             )
-            try:
-                self.adb_run(["reboot"], timeout=8)
-            except ProvisionError:
-                pass
+            if success:
+                self.screen_step(SCREEN_STEP_WIRELESS_ADB, "done")
+                self.screen_step(SCREEN_STEP_ADB_FRAMEWORK, "done")
+                # The reboot that ends a successful attempt is the one that
+                # applies the exploit's writes.
+                self.screen_step(SCREEN_STEP_APPLY_RESTART, "active")
+                self.cleanup_reboot_started = True
+            if self.screen_steps:
+                self.reboot_device()
+            else:
+                self.reboot_device(reason="Applying the changes", seconds=10)
             process.terminate()
             try:
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=3)
+        return success
+
+    # The hook is the ADB-framework boot part; the GhostLock route asks for it the same way.
+    def corepattern_adb_boot_hook_requested(self) -> bool:
+        return bool(
+            self.needs_uid1000_payload()
+            and (
+                self.adb_framework_boot_install_requested()
+                or self.adb_framework_boot_configured
+            )
+        )
+
+    def corepattern_runner_actions(self) -> tuple[list[str], list[str]]:
+        names: list[str] = []
+        lines: list[str] = []
+        if self.persist_wireless_adb or self.corepattern_adb_boot_hook_requested():
+            names.append("persistent_wireless_adb")
+        if self.persist_wireless_adb:
+            lines.append(
+                "runcon u:r:init:s0 /system/bin/setprop "
+                "persist.adb.tcp.port 5555"
+            )
+            lines.append(f"{COREPATTERN_ADB_BOOT_REMOTE} property")
+        if self.corepattern_adb_boot_hook_requested():
+            if (
+                self.uid1000_runtime_apk_remote
+                and self.uid1000_runtime_library_remote
+            ):
+                lines.append(
+                    f"{COREPATTERN_ADB_BOOT_REMOTE} hook "
+                    f"{CAMERA_LIGHT_HOOK_REMOTE} "
+                    f"{self.uid1000_runtime_apk_remote} "
+                    f"{self.uid1000_runtime_library_remote} || true"
+                )
+            else:
+                lines.append(
+                    'echo "WIRELESS_ADB_BOOT_HOOK_SKIPPED '
+                    'reason=runtime-paths-unavailable"'
+                )
+        if self.permission_grants:
+            if self.permission_grants_dump:
+                names.append("permission_grants_dump")
+                lines.append(
+                    "cat /data/system/packages.xml > "
+                    + COREPATTERN_PACKAGES_DUMP_REMOTE
+                )
+            if self.permission_grants_restore:
+                names.append("permission_grants_restore")
+                lines.append(f"{COREPATTERN_PACKAGES_REMOTE} restore")
+            if (
+                not self.permission_grants_dump
+                and not self.permission_grants_restore
+            ):
+                names.append("permission_grants")
+                if self.permission_grant_host:
+                    lines.append(
+                        "export GHOSTLOCK_PERMISSION_GRANT_HOST='"
+                        f"{self.permission_grant_host}'"
+                    )
+                if self.permission_grant_packages:
+                    lines.append(
+                        "export GHOSTLOCK_PERMISSION_GRANT_PACKAGES='"
+                        f"{self.permission_grant_packages}'"
+                    )
+                if self.permission_grant_cert:
+                    lines.append(
+                        "export GHOSTLOCK_PERMISSION_GRANT_CERTS='"
+                        f"{self.permission_grant_cert}'"
+                    )
+                lines.append(f"{COREPATTERN_PACKAGES_REMOTE} apply")
+        if self.ota_prep:
+            names.append("ota_prep")
+            lines.append(COREPATTERN_OTA_FLIP_REMOTE)
+            lines.append(COREPATTERN_UE_FLIP_REMOTE)
+            lines.append(COREPATTERN_OTA_BROADCAST)
+            lines.append("sleep 15")
+            lines.append(COREPATTERN_OTA_BROADCAST)
+        return names, lines
+
+    def corepattern_helper_script(
+        self, action_names: list[str], action_lines: list[str]
+    ) -> str:
+        return (
+            "\n".join(
+                (
+                    "#!/system/bin/sh",
+                    "exec 0</dev/null",
+                    f"exec >>{COREPATTERN_HELPER_LOG_REMOTE} 2>&1",
+                    (
+                        'echo "PORTAL_HELPER_BEGIN uid=$(id -u) '
+                        f'actions={",".join(action_names)}"'
+                    ),
+                    *action_lines,
+                    'echo "PORTAL_HELPER_END rc=$?"',
+                    "sync",
+                )
+            )
+            + "\n"
+        )
+
+    def prepare_corepattern_files(self) -> None:
+        # The arm log is made fresh here too: the exploit truncates it itself
+        # only once it starts, so the first poll of an attempt could otherwise
+        # read the previous attempt's failure line and judge this one stopped.
+        fresh = [COREPATTERN_HELPER_LOG_REMOTE, COREPATTERN_ARM_LOG_REMOTE]
+        if self.permission_grants_dump:
+            fresh.append(COREPATTERN_PACKAGES_DUMP_REMOTE)
+        fresh.extend(
+            (
+                COREPATTERN_PACKAGES_BACKUP_STAGE_REMOTE,
+                COREPATTERN_PACKAGES_STAGE_REMOTE,
+                COREPATTERN_PROPERTY_STAGE_REMOTE,
+            )
+        )
+        self.adb_run(["shell", "rm", "-f", *fresh], timeout=10, check=True)
+        self.adb_run(["shell", "touch", *fresh], timeout=10, check=True)
+        # Touched, never recreated: the first apply's pristine snapshot must survive
+        # every later attempt and every later apply.
+        self.adb_run(
+            ["shell", "touch", COREPATTERN_PACKAGES_BACKUP_REMOTE],
+            timeout=10,
+            check=True,
+        )
+        self.adb_run(
+            [
+                "shell",
+                "chmod",
+                "666",
+                *fresh,
+                COREPATTERN_PACKAGES_BACKUP_REMOTE,
+            ],
+            timeout=10,
+            check=True,
+        )
+        self.warm_corepattern_packages()
+        self.warm_corepattern_adb_boot()
+        self.warm_corepattern_ota_flip()
+        self.warm_corepattern_ue_flip()
+        if self.corepattern_adb_boot_hook_requested():
+            # The kernel helper reads this blob, and it cannot open a file whose
+            # decryption info went cold across the clean boot, so read it through
+            # the shell to warm it.
+            self.adb_run(
+                ["shell", "cat", CAMERA_LIGHT_HOOK_REMOTE],
+                timeout=5,
+                check=True,
+            )
+        print(
+            "COREPATTERN_FILES_READY paths="
+            + ",".join((*fresh, COREPATTERN_PACKAGES_BACKUP_REMOTE)),
+            flush=True,
+        )
+
+    # The kernel helper cannot exec a /data binary whose decryption info went cold across the clean boot, so copy it through the shell.
+    def warm_corepattern_binary(
+        self, remote: str, warm_remote: str, label: str
+    ) -> None:
+        try:
+            self.adb_run(
+                ["shell", "cp", remote, warm_remote],
+                timeout=30,
+                check=True,
+            )
+            self.adb_run(
+                ["shell", "mv", "-f", warm_remote, remote],
+                timeout=10,
+                check=True,
+            )
+            self.adb_run(
+                ["shell", "chmod", "0755", remote],
+                timeout=5,
+                check=True,
+            )
+            self.adb_run(["shell", "sync"], timeout=30, check=True)
+        except ProvisionError as exc:
+            raise ProvisionError(
+                f"could not warm the corepattern {label} copy: {exc}"
+            ) from exc
+
+    def warm_corepattern_packages(self) -> None:
+        self.warm_corepattern_binary(
+            COREPATTERN_PACKAGES_REMOTE,
+            COREPATTERN_PACKAGES_WARM_REMOTE,
+            "portal-packages",
+        )
+        print(
+            "COREPATTERN_PACKAGES_WARM path=" + COREPATTERN_PACKAGES_REMOTE,
+            flush=True,
+        )
+
+    def warm_corepattern_adb_boot(self) -> None:
+        self.warm_corepattern_binary(
+            COREPATTERN_ADB_BOOT_REMOTE,
+            COREPATTERN_ADB_BOOT_WARM_REMOTE,
+            "portal-adb-boot",
+        )
+        print(
+            "COREPATTERN_ADB_BOOT_WARM path=" + COREPATTERN_ADB_BOOT_REMOTE,
+            flush=True,
+        )
+
+    def warm_corepattern_ota_flip(self) -> None:
+        self.warm_corepattern_binary(
+            COREPATTERN_OTA_FLIP_REMOTE,
+            COREPATTERN_OTA_FLIP_WARM_REMOTE,
+            "ota-flip",
+        )
+        print(
+            "COREPATTERN_OTA_FLIP_WARM path=" + COREPATTERN_OTA_FLIP_REMOTE,
+            flush=True,
+        )
+
+    def warm_corepattern_ue_flip(self) -> None:
+        self.warm_corepattern_binary(
+            COREPATTERN_UE_FLIP_REMOTE,
+            COREPATTERN_UE_FLIP_WARM_REMOTE,
+            "ue-flip",
+        )
+        print(
+            "COREPATTERN_UE_FLIP_WARM path=" + COREPATTERN_UE_FLIP_REMOTE,
+            flush=True,
+        )
+
+    def install_corepattern_runner(
+        self, action_names: list[str], action_lines: list[str]
+    ) -> None:
+        script = self.corepattern_helper_script(action_names, action_lines)
+        with tempfile.TemporaryDirectory(prefix="portal-helper-") as temporary:
+            local = pathlib.Path(temporary) / "portal-helper"
+            local.write_bytes(script.encode("utf-8"))
+            self.adb_run(
+                ["shell", "rm", "-f", COREPATTERN_HELPER_REMOTE],
+                timeout=10,
+                check=True,
+            )
+            self.adb_run(
+                ["push", str(local), COREPATTERN_HELPER_REMOTE],
+                timeout=30,
+                check=True,
+            )
+        self.adb_run(
+            ["shell", "chmod", "0755", COREPATTERN_HELPER_REMOTE],
+            timeout=5,
+            check=True,
+        )
+        self.adb_run(["shell", "sync"], timeout=30, check=True)
+        print(
+            "COREPATTERN_HELPER_INSTALLED "
+            f"path={COREPATTERN_HELPER_REMOTE} "
+            f"actions={','.join(action_names)}",
+            flush=True,
+        )
+
+    def start_corepattern_exploit(self) -> None:
+        command = (
+            "cd /data/local/tmp && nohup sh -c "
+            "'./portal-exploit --stage 5 --payload dfree --seconds 1500 "
+            f"> {COREPATTERN_ARM_LOG_REMOTE} 2>&1; "
+            f"echo DONE >> {COREPATTERN_ARM_LOG_REMOTE}' "
+            ">/dev/null 2>&1 &"
+        )
+        result: subprocess.CompletedProcess[str] | None = None
+        try:
+            result = self.adb_run(["shell", command], timeout=30)
+        except ProvisionError as exc:
+            print(f"COREPATTERN_START_DETACHED timeout=30 detail={exc}")
+        if result is not None and result.returncode != 0:
+            print(
+                f"COREPATTERN_START_RC rc={result.returncode} "
+                f"output={result.stdout.strip()}"
+            )
+        print("COREPATTERN_EXPLOIT_STARTED seconds=1500", flush=True)
+
+    @staticmethod
+    def corepattern_arm_failure(arm_log: str, armed: bool) -> str:
+        for line in arm_log.splitlines():
+            if line.startswith("[-] stage 5: stopping"):
+                return f"the exploit stopped: {line}"
+            if (
+                line.startswith("[!] stage 5:")
+                and ("stopping" in line or "the run stops" in line)
+            ):
+                return f"the exploit stopped: {line}"
+        if not armed and re.search(r"^DONE$", arm_log, re.MULTILINE):
+            return "the exploit exited before it armed"
+        return ""
+
+    @staticmethod
+    def corepattern_end_marker(helper_log: str) -> int | None:
+        match = re.search(
+            r"^PORTAL_HELPER_END rc=(\d+)$", helper_log, re.MULTILINE
+        )
+        return int(match.group(1)) if match else None
+
+    def corepattern_helper_outcome(
+        self, helper_log: str, dump_bytes: int | None
+    ) -> tuple[bool, str]:
+        if "PORTAL_HELPER_END" in helper_log and (
+            self.corepattern_end_marker(helper_log) is None
+        ):
+            return False, "the helper end marker is malformed"
+        rc = self.corepattern_end_marker(helper_log)
+        if rc is None:
+            return False, "the helper log has no end marker"
+        if rc != 0:
+            return False, f"the helper exited with rc={rc}"
+        if (
+            self.permission_grants
+            and not self.permission_grants_dump
+            and not self.permission_grants_restore
+        ):
+            if re.search(
+                r"^portal-packages: (?:apply ok=1|check ok=1 present=1)",
+                helper_log,
+                re.MULTILINE,
+            ) is None:
+                return False, "the helper did not report the grant result"
+        if self.permission_grants_dump:
+            if dump_bytes is None:
+                return False, "the packages.xml dump was not written"
+            if dump_bytes <= 0:
+                return False, "the packages.xml dump is empty"
+        if self.ota_prep:
+            if re.search(r"^OTA_FLIP ok", helper_log, re.MULTILINE) is None:
+                return False, "the helper did not report the otad cert flip"
+            if re.search(r"^UE_FLIP ok", helper_log, re.MULTILINE) is None:
+                return False, "the helper did not report the update_engine flip"
+        if self.persist_wireless_adb and re.search(
+            r"^portal-adb-boot: property ok=1(?: |$)",
+            helper_log,
+            re.MULTILINE,
+        ) is None:
+            return False, "the helper did not report the wireless ADB property"
+        if self.corepattern_adb_boot_hook_requested():
+            refused = re.search(
+                r"^portal-adb-boot: hook ok=0 reason=(\S+)$",
+                helper_log,
+                re.MULTILINE,
+            )
+            if refused is not None:
+                print(
+                    "WIRELESS_ADB_BOOT_HOOK_SKIPPED "
+                    f"reason={refused.group(1)}",
+                    flush=True,
+                )
+            elif (
+                "WIRELESS_ADB_BOOT_HOOK_SKIPPED" not in helper_log
+                and re.search(
+                    r"^portal-adb-boot: hook ok=1 ",
+                    helper_log,
+                    re.MULTILINE,
+                )
+                is None
+            ):
+                return False, "the helper did not report the ADB boot hook result"
+        return True, "ok"
+
+    def corepattern_dump_size(self) -> int | None:
+        try:
+            result = self.adb_run(
+                ["shell", "wc", "-c", COREPATTERN_PACKAGES_DUMP_REMOTE],
+                timeout=15,
+            )
+        except ProvisionError as exc:
+            print(f"COREPATTERN_DUMP_READ_FAILED detail={exc}", flush=True)
+            return None
+        fields = result.stdout.split()
+        if not fields or not fields[0].isdigit():
+            print(
+                "COREPATTERN_DUMP_READ_FAILED output="
+                + result.stdout.strip(),
+                flush=True,
+            )
+            return None
+        return int(fields[0])
+
+    def wait_corepattern_helper(
+        self, attempt: int, boot_id: str
+    ) -> tuple[bool, str]:
+        if self.target is None:
+            raise ProvisionError("target must be selected before waiting")
+        deadline = time.monotonic() + self.target.corepattern_timeout_seconds
+        armed = False
+        arm_log = ""
+        helper_log = ""
+        failure = ""
+        while True:
+            try:
+                arm_log = self.adb_run(
+                    ["shell", "cat", COREPATTERN_ARM_LOG_REMOTE], timeout=15
+                ).stdout
+            except ProvisionError as exc:
+                print(f"COREPATTERN_ARM_READ_RETRY detail={exc}", flush=True)
+            try:
+                helper_log = self.adb_run(
+                    ["shell", "cat", COREPATTERN_HELPER_LOG_REMOTE], timeout=15
+                ).stdout
+            except ProvisionError as exc:
+                print(f"COREPATTERN_HELPER_READ_RETRY detail={exc}", flush=True)
+            if not armed and COREPATTERN_ARMED_MARKER in arm_log:
+                armed = True
+                print(f"COREPATTERN_ARMED attempt={attempt}", flush=True)
+            if (
+                self.corepattern_end_marker(helper_log) is not None
+                or "PORTAL_HELPER_END" in helper_log
+            ):
+                break
+            observed_boot_id = ""
+            try:
+                observed_boot_id = self.adb_run(
+                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                    timeout=5,
+                ).stdout.strip()
+            except ProvisionError as exc:
+                print(
+                    f"COREPATTERN_BOOT_ID_READ_RETRY detail={exc}",
+                    flush=True,
+                )
+            if (
+                re.fullmatch(r"[0-9a-fA-F-]{36}", observed_boot_id)
+                and observed_boot_id != boot_id
+            ):
+                failure = "the device rebooted during the run"
+                break
+            failure = self.corepattern_arm_failure(arm_log, armed)
+            if failure:
+                break
+            if time.monotonic() >= deadline:
+                failure = "timeout"
+                break
+            time.sleep(COREPATTERN_POLL_SECONDS)
+        (self.log_dir / f"attempt-{attempt}-arm.log").write_text(
+            arm_log, encoding="utf-8"
+        )
+        (self.log_dir / f"attempt-{attempt}-helper.log").write_text(
+            helper_log, encoding="utf-8"
+        )
+        if arm_log.strip():
+            print(f"COREPATTERN_ARM_LOG attempt={attempt}", flush=True)
+            print(arm_log.rstrip(), flush=True)
+        if helper_log.strip():
+            print(f"COREPATTERN_HELPER_LOG attempt={attempt}", flush=True)
+            print(helper_log.rstrip(), flush=True)
+        if failure:
+            return False, failure
+        dump_bytes = (
+            self.corepattern_dump_size() if self.permission_grants_dump else None
+        )
+        return self.corepattern_helper_outcome(helper_log, dump_bytes)
+
+    def corepattern_exploit(self, attempt: int) -> bool:
+        if self.target is None:
+            raise ProvisionError("target must be selected before exploitation")
+        if self.target.root_route != "corepattern":
+            raise ProvisionError(
+                f"{self.target.key} does not use the corepattern route"
+            )
+        action_names, action_lines = self.corepattern_runner_actions()
+        if not action_names:
+            raise ProvisionError(
+                "no corepattern helper action matches the requested actions"
+            )
+        if (
+            self.permission_grant_rules
+            or self.permission_grant_remove_host_pastsigs
+        ):
+            print(
+                "COREPATTERN_GRANT_OPTIONS_UNUSED "
+                "note=portal-packages applies its own grant set",
+                flush=True,
+            )
+        self.prepare_corepattern_files()
+        self.install_corepattern_runner(action_names, action_lines)
+        boot_id = self.adb_run(
+            ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+            timeout=5,
+            check=True,
+        ).stdout.strip()
+        if not re.fullmatch(r"[0-9a-fA-F-]{36}", boot_id):
+            raise ProvisionError(
+                "could not read the device boot id before the corepattern "
+                f"run: {boot_id!r}"
+            )
+        self.start_corepattern_exploit()
+        success, reason = self.wait_corepattern_helper(attempt, boot_id)
+        print(
+            f"COREPATTERN_RESULT attempt={attempt} success={int(success)} "
+            f"reason={reason}",
+            flush=True,
+        )
+        print(
+            f"INSTALL_ATTEMPT_RESULT attempt={attempt} "
+            f"success={int(success)} "
+            f"early_failure={int(not success and reason != 'timeout')}",
+            flush=True,
+        )
+        if success:
+            self.screen_step(SCREEN_STEP_WIRELESS_ADB, "done")
+            self.screen_step(SCREEN_STEP_ADB_FRAMEWORK, "done")
+        if success and self.ota_prep:
+            print(
+                "COREPATTERN_OTA_PREP_KEEP_ARMED note=the armed exploit must "
+                "not be killed and the device must not reboot before the "
+                "update; the update's own reboot clears it",
+                flush=True,
+            )
+        else:
+            # An armed exploit holds the corrupted heap open, so only a reboot
+            # may stop it; its exit would panic the device.
+            if success:
+                self.screen_step(SCREEN_STEP_APPLY_RESTART, "active")
+                self.cleanup_reboot_started = True
+            if self.screen_steps:
+                self.reboot_device()
+            else:
+                self.reboot_device(reason="Applying the changes", seconds=10)
         return success
 
     def verify_watchdog(self, wait_seconds: int = 25) -> str:
@@ -6588,11 +7540,23 @@ class PortalProvisioner:
         )
 
     def verify_across_two_reboots(self, first_boot: str | None = None) -> None:
+        # The checklist names one verification restart, so both reboots this call
+        # can make are that one check.
+        countdown_reason = "" if self.screen_steps else "Checking the changes stick"
+        countdown_seconds = SCREEN_COUNTDOWN_SECONDS if self.screen_steps else 10
         if first_boot is None:
-            _, first_boot = self.reboot()
+            _, first_boot = self.reboot(
+                SCREEN_STEP_VERIFY_RESTART,
+                reason=countdown_reason,
+                seconds=countdown_seconds,
+            )
         self.verify_requested_state()
         print("VERIFY_REBOOT starting", flush=True)
-        before, second_boot = self.reboot()
+        before, second_boot = self.reboot(
+            SCREEN_STEP_VERIFY_RESTART,
+            reason=countdown_reason,
+            seconds=countdown_seconds,
+        )
         if before != first_boot:
             raise ProvisionError(
                 f"unexpected boot changed before verification: {first_boot} -> {before}"
@@ -6649,6 +7613,7 @@ class PortalProvisioner:
                 self.create_backup_bundle(self.backup_path)
             return
         self.verify_target()
+        self.ensure_route_actions_supported()
         self.adb_framework_boot_configured = (
             self.adb_framework_boot_preflight()
         )
@@ -6667,7 +7632,11 @@ class PortalProvisioner:
                     f"system_theme={self.system_theme_control} logs={self.log_dir}"
                 )
                 return
-        if self.privileged_requested() and not self.skip_build:
+        if (
+            self.privileged_requested()
+            and not self.skip_build
+            and not self.uses_corepattern_route()
+        ):
             android_build_environment(self.target)
         # Resolve host-side downloads before any exploit bootstrap can reboot the
         # Portal. This turns a missing host network connection into an immediate,
@@ -6702,6 +7671,7 @@ class PortalProvisioner:
                 "CAMERA_LIGHT_AUTO_RESTORE reason=camera-capture-incompatible",
                 flush=True,
             )
+        self.ensure_route_actions_supported()
         if (
             self.restore_camera_light
             and self.requested_actions() == {"restore_camera_light": True}
@@ -6739,6 +7709,7 @@ class PortalProvisioner:
         self.persist_wireless_adb = (
             not self.adb_framework_only
             and not self.permission_grants
+            and not self.ota_prep
             and self.privileged_requested()
             and persistent_port != "5555"
         )
@@ -6759,6 +7730,7 @@ class PortalProvisioner:
             and self.target.audio_installer_credentials
             and not self.wireless_adb_only
             and not self.adb_framework_only
+            and self.later_bootstrap_action_requested()
         ):
             phase_logs = self.log_dir / "wireless-adb-bootstrap"
             phase_logs.mkdir(parents=True, exist_ok=True)
@@ -6772,6 +7744,7 @@ class PortalProvisioner:
                 self.attempts,
                 phase_logs,
                 skip_build=self.skip_build,
+                screen_package=self.screen_package,
                 wireless_adb_only=True,
             ).provision()
             self.connect(wait_seconds=600)
@@ -6797,6 +7770,7 @@ class PortalProvisioner:
             and self.target
             and self.target.uid1000_installer_credentials
             and not self.adb_framework_only
+            and self.later_bootstrap_action_requested()
         ):
             phase_logs = self.log_dir / "adb-framework-bootstrap"
             phase_logs.mkdir(parents=True, exist_ok=True)
@@ -6810,6 +7784,7 @@ class PortalProvisioner:
                 self.attempts,
                 phase_logs,
                 skip_build=self.skip_build,
+                screen_package=self.screen_package,
                 adb_framework_only=True,
             ).provision()
             self.connect(wait_seconds=600)
@@ -6844,6 +7819,7 @@ class PortalProvisioner:
                 phase_logs,
                 audio=True,
                 skip_build=self.skip_build,
+                screen_package=self.screen_package,
             ).provision()
             self.connect(wait_seconds=600)
             self.verify_target()
@@ -6885,6 +7861,7 @@ class PortalProvisioner:
                 phase_logs,
                 device_owner=True,
                 skip_build=self.skip_build,
+                screen_package=self.screen_package,
             ).provision()
             self.connect(wait_seconds=600)
             self.verify_target()
@@ -6925,6 +7902,7 @@ class PortalProvisioner:
                 disable_updates=True,
                 force_ota_block=True,
                 skip_build=self.skip_build,
+                screen_package=self.screen_package,
             ).provision()
             self.connect(wait_seconds=600)
             self.verify_target()
@@ -6980,6 +7958,7 @@ class PortalProvisioner:
                     remove_meta_accounts=True,
                     skip_build=self.skip_build,
                     meta_accounts_auth_only=True,
+                    screen_package=self.screen_package,
                 ).provision()
                 self.connect(wait_seconds=600)
                 self.verify_target()
@@ -7005,6 +7984,7 @@ class PortalProvisioner:
                     remove_meta_accounts=True,
                     skip_build=self.skip_build,
                     meta_accounts_local_only=True,
+                    screen_package=self.screen_package,
                 ).provision()
                 self.connect(wait_seconds=600)
                 self.verify_target()
@@ -7022,6 +8002,7 @@ class PortalProvisioner:
                 remove_meta_accounts=True,
                 skip_build=self.skip_build,
                 meta_accounts_finalize_only=True,
+                screen_package=self.screen_package,
             ).provision()
             self.connect(wait_seconds=600)
             self.verify_target()
@@ -7052,6 +8033,7 @@ class PortalProvisioner:
                 phase_logs,
                 remove_meta_accounts=True,
                 skip_build=self.skip_build,
+                screen_package=self.screen_package,
             ).provision()
             self.connect(wait_seconds=600)
             self.verify_target()
@@ -7099,6 +8081,7 @@ class PortalProvisioner:
                 debloat=True,
                 block_remote_wipe=self.block_remote_wipe,
                 skip_build=self.skip_build,
+                screen_package=self.screen_package,
             ).provision()
             self.connect(wait_seconds=600)
             self.verify_target()
@@ -7143,6 +8126,7 @@ class PortalProvisioner:
                 phase_logs,
                 block_remote_wipe=True,
                 skip_build=self.skip_build,
+                screen_package=self.screen_package,
             ).provision()
             self.connect(wait_seconds=600)
             self.verify_target()
@@ -7187,6 +8171,7 @@ class PortalProvisioner:
                 phase_logs,
                 optimize_presence=True,
                 skip_build=self.skip_build,
+                screen_package=self.screen_package,
             ).provision()
             self.connect(wait_seconds=600)
             self.verify_target()
@@ -7240,6 +8225,7 @@ class PortalProvisioner:
                 optimize_presence=True,
                 presence_fps_cap=self.presence_fps_cap,
                 skip_build=self.skip_build,
+                screen_package=self.screen_package,
             ).provision()
             self.connect(wait_seconds=600)
             self.verify_target()
@@ -7286,6 +8272,7 @@ class PortalProvisioner:
 
         privileged_action = (
             self.permission_grants
+            or self.ota_prep
             or self.persist_wireless_adb
             or self.adb_framework_boot_install_requested()
             or (self.audio and not self.audio_already_configured)
@@ -7383,7 +8370,12 @@ class PortalProvisioner:
                         )
                     else:
                         print(f"INSTALL_ATTEMPT={attempt} preparing clean boot", flush=True)
-                        _, boot_id = self.reboot()
+                        clean_reason, clean_seconds = self.clean_boot_countdown()
+                        self.screen_step(SCREEN_STEP_CLEAN_BOOT, "active")
+                        _, boot_id = self.reboot(
+                            reason=clean_reason, seconds=clean_seconds
+                        )
+                        self.screen_step(SCREEN_STEP_CLEAN_BOOT, "done")
                 else:
                     boot_id = clean_boot_id
                     clean_boot_id = None
@@ -7392,6 +8384,10 @@ class PortalProvisioner:
                         f"boot_id={boot_id}",
                         flush=True,
                     )
+                # The exploit sets the wireless recovery channel up, so that step is
+                # the one the screen shows as running while the helper works; a
+                # failed attempt leaves it running into the next attempt.
+                self.screen_step(SCREEN_STEP_WIRELESS_ADB, "active")
                 if self.target.address_discovery_settle_seconds:
                     print(
                         "ADDRESS_DISCOVERY_SETTLE "
@@ -7399,53 +8395,75 @@ class PortalProvisioner:
                         flush=True,
                     )
                     time.sleep(self.target.address_discovery_settle_seconds)
-                try:
-                    base = self.kaslr_base(str(attempt))
-                    memstart = self.memstart(str(attempt))
-                except ProvisionError as exc:
-                    print(f"ADDRESS_DISCOVERY_RETRY attempt={attempt} error={exc}")
+                if self.target.root_route == "corepattern":
+                    print(
+                        f"COREPATTERN_ATTEMPT attempt={attempt} "
+                        f"boot_id={boot_id}",
+                        flush=True,
+                    )
+                    exploit_ok = self.corepattern_exploit(attempt)
+                else:
                     try:
-                        self.connect(wait_seconds=600)
-                        recovered_boot = self.adb_run(
-                            [
-                                "shell",
-                                "cat",
-                                "/proc/sys/kernel/random/boot_id",
-                            ],
-                            timeout=5,
-                            check=True,
-                        ).stdout.strip()
-                        if recovered_boot:
-                            clean_boot_id = recovered_boot
-                            print(
-                                "ADDRESS_DISCOVERY_RECOVERED "
-                                f"boot_id={recovered_boot}",
-                                flush=True,
-                            )
-                            if self.target.address_discovery_reboot_on_failure:
+                        base = self.kaslr_base(str(attempt))
+                        memstart = self.memstart(str(attempt))
+                    except ProvisionError as exc:
+                        print(
+                            f"ADDRESS_DISCOVERY_RETRY attempt={attempt} "
+                            f"error={exc}"
+                        )
+                        try:
+                            self.connect(wait_seconds=600)
+                            recovered_boot = self.adb_run(
+                                [
+                                    "shell",
+                                    "cat",
+                                    "/proc/sys/kernel/random/boot_id",
+                                ],
+                                timeout=5,
+                                check=True,
+                            ).stdout.strip()
+                            if recovered_boot:
+                                clean_boot_id = recovered_boot
                                 print(
-                                    "ADDRESS_DISCOVERY_REBOOT "
-                                    "reason=unusable-capture",
+                                    "ADDRESS_DISCOVERY_RECOVERED "
+                                    f"boot_id={recovered_boot}",
                                     flush=True,
                                 )
-                                _, clean_boot_id = self.reboot()
-                    except ProvisionError as reconnect_error:
-                        print(
-                            "ADDRESS_DISCOVERY_RECONNECT_FAILED "
-                            f"error={reconnect_error}",
-                            flush=True,
-                        )
-                    continue
-                print(
-                    f"RUNTIME_ADDRESSES attempt={attempt} boot_id={boot_id} "
-                    f"kaslr={base:#x} memstart={memstart:#x}",
-                    flush=True,
-                )
-                exploit_ok = self.exploit(base, memstart, attempt)
-                post_attempt_boot = self.connect_after_reboot(boot_id)
+                                if self.target.address_discovery_reboot_on_failure:
+                                    print(
+                                        "ADDRESS_DISCOVERY_REBOOT "
+                                        "reason=unusable-capture",
+                                        flush=True,
+                                    )
+                                    _, clean_boot_id = self.reboot(
+                                        reason="Reading the kernel addresses again",
+                                        seconds=10,
+                                    )
+                        except ProvisionError as reconnect_error:
+                            print(
+                                "ADDRESS_DISCOVERY_RECONNECT_FAILED "
+                                f"error={reconnect_error}",
+                                flush=True,
+                            )
+                        continue
+                    print(
+                        f"RUNTIME_ADDRESSES attempt={attempt} boot_id={boot_id} "
+                        f"kaslr={base:#x} memstart={memstart:#x}",
+                        flush=True,
+                    )
+                    exploit_ok = self.exploit(base, memstart, attempt)
+                if exploit_ok and self.ota_prep:
+                    # No reboot followed this attempt, so the boot id stands and
+                    # the armed exploit keeps running into the update.
+                    post_attempt_boot = boot_id
+                else:
+                    post_attempt_boot = self.connect_after_reboot(boot_id)
                 if not exploit_ok:
                     clean_boot_id = post_attempt_boot
                     continue
+                if self.cleanup_reboot_started:
+                    self.cleanup_reboot_started = False
+                    self.screen_step(SCREEN_STEP_APPLY_RESTART, "done")
                 if use_exploit_sentinel:
                     self.uninstall_exploit_sentinel()
                     sentinel_removed = True
@@ -7485,16 +8503,68 @@ class PortalProvisioner:
                 ):
                     self.restore_uid1000_package_state_if_unused()
                 if self.permission_grants:
+                    if self.uses_corepattern_route():
+                        self.write_state("complete")
+                        if self.permission_grants_dump:
+                            print(
+                                "PERMISSION_GRANTS_DUMPED "
+                                f"boot_id={post_attempt_boot} next=ready "
+                                f"path={COREPATTERN_PACKAGES_DUMP_REMOTE}",
+                                flush=True,
+                            )
+                        elif self.permission_grants_restore:
+                            print(
+                                "PERMISSION_GRANTS_RESTORED "
+                                f"boot_id={post_attempt_boot} next=ready "
+                                "note=packages.xml put back",
+                                flush=True,
+                            )
+                        else:
+                            # The corepattern helper replaced packages.xml through
+                            # a staged copy before this boot, so nothing is pending.
+                            print(
+                                "PERMISSION_GRANTS_INSTALLED "
+                                f"boot_id={post_attempt_boot} next=ready "
+                                "note=packages.xml replaced",
+                                flush=True,
+                            )
+                        return
                     # Step 4.4 ends here: the helper + boot hook + grant config
                     # + dry-run marker are installed and packages.xml is
                     # untouched. The first post-hook boot runs the helper's
                     # no-op dry-run self-test (Step 4.5.1), confirmed manually
                     # via logcat before the first real edit.
                     self.write_state("complete")
+                    if self.permission_grants_dump:
+                        print(
+                            "PERMISSION_GRANTS_DUMPED "
+                            f"boot_id={post_attempt_boot} next=dry-run-boot "
+                            "note=packages.xml untouched",
+                            flush=True,
+                        )
+                    elif self.permission_grants_restore:
+                        print(
+                            "PERMISSION_GRANTS_RESTORED "
+                            f"boot_id={post_attempt_boot} next=dry-run-boot "
+                            "note=packages.xml put back",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            "PERMISSION_GRANTS_INSTALLED "
+                            f"boot_id={post_attempt_boot} next=dry-run-boot "
+                            "note=packages.xml untouched",
+                            flush=True,
+                        )
+                    return
+                if self.ota_prep:
+                    # The flips and the update check are done in this boot, and
+                    # the update reboots the device on its own when ready.
+                    self.write_state("complete")
                     print(
-                        "PERMISSION_GRANTS_INSTALLED "
-                        f"boot_id={post_attempt_boot} next=dry-run-boot "
-                        "note=packages.xml untouched",
+                        "OTA_PREP_INSTALLED "
+                        f"boot_id={post_attempt_boot} flips=2 trigger=2 "
+                        "next=ready",
                         flush=True,
                     )
                     return
@@ -7685,6 +8755,17 @@ def build(
 ) -> None:
     if target is None:
         raise ProvisionError("target must be selected before building")
+    if target.root_route == "corepattern":
+        for path in (
+            COREPATTERN_EXPLOIT_LOCAL,
+            COREPATTERN_PACKAGES_LOCAL,
+            COREPATTERN_ADB_BOOT_LOCAL,
+            COREPATTERN_OTA_FLIP_LOCAL,
+            COREPATTERN_UE_FLIP_LOCAL,
+        ):
+            if not path.is_file() or path.stat().st_size == 0:
+                raise ProvisionError(f"missing build output: {path}")
+        return
     environment = android_build_environment(target)
     commands = [
         ["make", "-C", str(ROOT / "exploit"), "-j2", target.make_target]
@@ -7939,9 +9020,10 @@ def parse_args() -> argparse.Namespace:
         "--permission-grants",
         action="store_true",
         help=(
-            "install the UID-1000 permission-grant helper and boot hook, then "
-            "write the grant config and dry-run marker; packages.xml is NOT "
-            "edited by this action"
+            "apply the permission-grant action: the GhostLock route installs "
+            "the UID-1000 helper and boot hook and writes the grant config "
+            "without editing packages.xml, while the corepattern route runs "
+            "the portal-packages helper, which edits packages.xml"
         ),
     )
     parser.add_argument(
@@ -8004,8 +9086,19 @@ def parse_args() -> argparse.Namespace:
         "--permission-grants-restore",
         action="store_true",
         help=(
-            "recovery: restore the pristine packages.xml saved as "
-            ".permtest-bak, removing all injected past signatures"
+            "recovery: restore the pristine packages.xml saved by the first "
+            "grant, removing all injected past signatures (the older route "
+            "saves it as .permtest-bak, the corepattern route as "
+            "/data/local/tmp/portal-packages.bak)"
+        ),
+    )
+    parser.add_argument(
+        "--ota-prep",
+        action="store_true",
+        help=(
+            "corepattern route only: patch the running OTA daemons in memory "
+            "so a downgrade download passes its certificate and timestamp "
+            "checks, then trigger the OTA check without rebooting"
         ),
     )
     debloat_group = parser.add_mutually_exclusive_group()
@@ -8117,9 +9210,29 @@ def parse_args() -> argparse.Namespace:
         type=pathlib.Path,
         help="directory for exploit attempt logs (default: a timestamp under /tmp)",
     )
+    parser.add_argument(
+        "--screen-package",
+        metavar="PACKAGE",
+        help=(
+            "drive the checklist app with this package name while the run "
+            "works: count the Portal down before every restart, and show the "
+            "checklist again right after each restart"
+        ),
+    )
+    parser.add_argument(
+        "--screen-steps",
+        action="store_true",
+        help=(
+            "with --screen-package, also tick the root work's five steps by "
+            "name; pass this for the run that does that work, and not for a "
+            "run nested inside it"
+        ),
+    )
     args = parser.parse_args()
     if args.force_ota_block and not args.disable_updates:
         parser.error("--force-ota-block requires --disable-updates")
+    if args.screen_steps and not args.screen_package:
+        parser.error("--screen-steps requires --screen-package")
     if args.permission_grants_dump:
         args.permission_grants = True
     if args.permission_grants_restore:
@@ -8212,6 +9325,7 @@ def parse_args() -> argparse.Namespace:
             args.restore_camera_light,
             args.system_theme_control is not None,
             args.permission_grants,
+            args.ota_prep,
         )
     )
     if args.shizuku_apk and not args.shizuku:
@@ -8244,63 +9358,68 @@ def main() -> int:
     stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
     log_dir = args.log_dir or pathlib.Path(f"/tmp/portal-provision-{stamp}")
     log_dir.mkdir(parents=True, exist_ok=True)
+    provisioner = PortalProvisioner(
+        args.serial,
+        args.attempts,
+        log_dir,
+        audio=args.audio,
+        restore_audio=args.restore_audio,
+        install_kiosk_satellite=args.install_kiosk_satellite,
+        kiosk_permissions=args.kiosk_permissions,
+        device_owner=args.device_owner,
+        kiosk_home=args.kiosk_home,
+        restore_kiosk_home=args.restore_kiosk_home,
+        disable_updates=args.disable_updates,
+        force_ota_block=args.force_ota_block,
+        enable_updates=args.enable_updates,
+        block_remote_wipe=args.block_remote_wipe,
+        restore_remote_wipe=args.restore_remote_wipe,
+        debloat=args.debloat,
+        restore_bloat=args.restore_bloat,
+        remove_meta_accounts=args.remove_meta_accounts,
+        optimize_presence=args.optimize_presence,
+        restore_presence_profile=args.restore_presence_profile,
+        presence_fps_cap=args.presence_fps_cap,
+        restore_presence_fps=args.restore_presence_fps,
+        privacy_dns=args.privacy_dns,
+        dhcp_dns=args.dhcp_dns,
+        restore_privacy_dns=args.restore_privacy_dns,
+        allow_app_updates=args.allow_app_updates,
+        restore_app_verifier=args.restore_app_verifier,
+        shizuku=args.shizuku,
+        remove_shizuku=args.remove_shizuku,
+        disable_camera_light=args.disable_camera_light,
+        restore_camera_light=args.restore_camera_light,
+        permission_grants=args.permission_grants,
+        permission_grant_rules=args.permission_grant_rules,
+        permission_grant_packages=args.permission_grant_packages,
+        permission_grant_host=args.permission_grant_host,
+        permission_grant_cert=args.permission_grant_cert,
+        permission_grant_remove_host_pastsigs=(
+            args.permission_grant_remove_host_pastsigs
+        ),
+        permission_grants_dump=args.permission_grants_dump,
+        permission_grants_restore=args.permission_grants_restore,
+        ota_prep=args.ota_prep,
+        system_theme_control=args.system_theme_control,
+        shizuku_apk=args.shizuku_apk,
+        status_only=args.status or args.backup_only,
+        dry_run=args.dry_run,
+        backup_path=args.backup,
+        recover=args.recover,
+        skip_build=args.skip_build,
+        persistent_wireless_adb=args.persistent_wireless_adb,
+        disable_adb_auth_timeout=args.disable_adb_auth_timeout,
+        restore_adb_auth_timeout=args.restore_adb_auth_timeout,
+        screen_package=args.screen_package,
+        screen_steps=args.screen_steps,
+    )
     try:
-        PortalProvisioner(
-            args.serial,
-            args.attempts,
-            log_dir,
-            audio=args.audio,
-            restore_audio=args.restore_audio,
-            install_kiosk_satellite=args.install_kiosk_satellite,
-            kiosk_permissions=args.kiosk_permissions,
-            device_owner=args.device_owner,
-            kiosk_home=args.kiosk_home,
-            restore_kiosk_home=args.restore_kiosk_home,
-            disable_updates=args.disable_updates,
-            force_ota_block=args.force_ota_block,
-            enable_updates=args.enable_updates,
-            block_remote_wipe=args.block_remote_wipe,
-            restore_remote_wipe=args.restore_remote_wipe,
-            debloat=args.debloat,
-            restore_bloat=args.restore_bloat,
-            remove_meta_accounts=args.remove_meta_accounts,
-            optimize_presence=args.optimize_presence,
-            restore_presence_profile=args.restore_presence_profile,
-            presence_fps_cap=args.presence_fps_cap,
-            restore_presence_fps=args.restore_presence_fps,
-            privacy_dns=args.privacy_dns,
-            dhcp_dns=args.dhcp_dns,
-            restore_privacy_dns=args.restore_privacy_dns,
-            allow_app_updates=args.allow_app_updates,
-            restore_app_verifier=args.restore_app_verifier,
-            shizuku=args.shizuku,
-            remove_shizuku=args.remove_shizuku,
-            disable_camera_light=args.disable_camera_light,
-            restore_camera_light=args.restore_camera_light,
-            permission_grants=args.permission_grants,
-            permission_grant_rules=args.permission_grant_rules,
-            permission_grant_packages=args.permission_grant_packages,
-            permission_grant_host=args.permission_grant_host,
-            permission_grant_cert=args.permission_grant_cert,
-            permission_grant_remove_host_pastsigs=(
-                args.permission_grant_remove_host_pastsigs
-            ),
-            permission_grants_dump=args.permission_grants_dump,
-            permission_grants_restore=args.permission_grants_restore,
-            system_theme_control=args.system_theme_control,
-            shizuku_apk=args.shizuku_apk,
-            status_only=args.status or args.backup_only,
-            dry_run=args.dry_run,
-            backup_path=args.backup,
-            recover=args.recover,
-            skip_build=args.skip_build,
-            persistent_wireless_adb=args.persistent_wireless_adb,
-            disable_adb_auth_timeout=args.disable_adb_auth_timeout,
-            restore_adb_auth_timeout=args.restore_adb_auth_timeout,
-        ).provision()
+        provisioner.provision()
     except (ProvisionError, OSError, zipfile.BadZipFile) as exc:
         print(f"PROVISION_ERROR: {exc}", file=sys.stderr)
         return 1
+    provisioner.screen_finish_steps()
     return 0
 
 

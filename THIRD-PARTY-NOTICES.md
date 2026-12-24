@@ -282,5 +282,3 @@ and does not include or redistribute them:
   https://adoptium.net/
 - **Python** — Python Software Foundation License — © Python Software Foundation
   https://www.python.org/
-- **simpleperf** — Apache License 2.0 — © The Android Open Source Project
-  https://android.googlesource.com/platform/prebuilts/simpleperf

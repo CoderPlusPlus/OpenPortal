@@ -9,6 +9,8 @@ presence-helper/build/*
 uid1000-helper/build/*
 !uid1000-helper/build/.gitkeep
 exploit-sentinel/build/*
+exploit-corepattern/build/*
+dns-guard/build/*
 exploit/portal-*
 *.o
 *.so
@@ -44,3 +46,10 @@ AGENTS.md
 !uid1000-helper/build/portal-camera-led-watch-aloha
 !uid1000-helper/build/portal-uid1000-hook-aloha.bin
 !uid1000-helper/build/portal-uid1000-runtime.apk
+!exploit-corepattern/build/portal-exploit
+!exploit-corepattern/build/portal-packages
+!exploit-corepattern/build/portal-adb-boot
+!exploit-corepattern/build/ota-flip
+!exploit-corepattern/build/ue-flip
+!setup-screen/build/portal-setup-screen.apk
+!dns-guard/build/portal-dnsguard.apk

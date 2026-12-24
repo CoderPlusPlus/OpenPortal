@@ -29,15 +29,23 @@
          first in its past-signature list, then Messenger's cert, so presence
          keeps its identity (other Facebook apps still trust it) while Android's
          duplicate-permission check accepts Messenger.
+      6  Block Meta's OTA updates on the Portal itself with the DNS guard
+         (dev.portal.dnsguard): it runs as a VPN that answers the update names
+         with NXDOMAIN, and it is kept running by the always-on VPN setting.
+         Asked for before it runs; declining leaves the updates alone.
+      7  Allow Meta's OTA updates again: stop the guard and put the Private DNS
+         and always-on VPN settings back the way Phase 6 found them. Opt-in
+         only, run with -Phases 7.
 
     Every phase is safe to run again: if the target state already holds, the
     phase is skipped and reported as already-satisfied.
 
 .PARAMETER Phases
     Comma-separated list of phases to run. Default runs all of them
-    (1,2,3,4,5). A phase that isn't listed is skipped: its heading is printed
+    (1,2,3,4,5,6). A phase that isn't listed is skipped: its heading is printed
     followed by a single "[Skipped]" line. Example: -Phases 1,2,5 runs 1, 2 and
-    5, skipping 3 and 4.
+    5, skipping 3 and 4. Phase 7 is available but never runs by default, because
+    it turns the OTA guard back off.
 
 .PARAMETER Serial
     adb serial of the Portal (USB). Auto-detected when omitted.
@@ -55,8 +63,9 @@
     Check the payload-build requirements. The build is Linux only and this
     Windows launcher cannot run it, so -Rebuild stops with the requirements
     instead of building. Off by default, which uses the prebuilt payloads in the
-    repo and is what you want for a quick restore. To rebuild, run the
-    provisioner on a Linux host (WSL counts), then run OpenPortal without
+    repo and is what you want for a quick restore. To rebuild, run the Makefiles
+    under portal-root-kiosk-satellite-main (exploit-corepattern and
+    uid1000-helper) on a Linux host (WSL counts), then run OpenPortal without
     -Rebuild.
 
 .EXAMPLE
@@ -70,7 +79,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Phases = "1,2,3,4,5",
+    [string]$Phases = "1,2,3,4,5,6",
     [string]$Serial = "",
     [string]$ToolRoot = "",
     [string]$LogRoot = "$env:LOCALAPPDATA\Temp\opencode\portal-provision",
@@ -107,343 +116,11 @@ $script:Serial = $Serial
 $script:PortalIp = $null
 $script:PythonExe = "python"
 
-function Write-Phase([string]$m) { Write-Host "`n== $m" -ForegroundColor Cyan }
-function Write-Ok([string]$m)    { Write-Host "[ok]  $m" -ForegroundColor Green }
-function Write-Notice([string]$m){ Write-Host "[..]  $m" -ForegroundColor Yellow }
-function Write-Bad([string]$m)   { Write-Host "[!!]  $m" -ForegroundColor Red }
+# Shared helpers (console output, dependency bootstrap, adb plumbing) live here:
+. (Join-Path $PSScriptRoot "tools\OpenPortalTools.ps1")
 
-# A padded ASCII box for the final message.
-function Write-DoneBox([string]$Text, [int]$Width = 64) {
-    if ($Text.Length -gt $Width - 2) { $Width = $Text.Length + 2 }
-    $border = "+" + ("-" * $Width) + "+"
-    $blank  = "|" + (" " * $Width) + "|"
-    $pad    = $Width - $Text.Length
-    $left   = [math]::Floor($pad / 2)
-    $right  = $pad - $left
-    $mid    = "|" + (" " * $left) + $Text + (" " * $right) + "|"
-    Write-Host ""
-    Write-Host $border -ForegroundColor Green
-    Write-Host $blank  -ForegroundColor Green
-    Write-Host $mid    -ForegroundColor Green
-    Write-Host $blank  -ForegroundColor Green
-    Write-Host $border -ForegroundColor Green
-    Write-Host ""
-}
-
-# Prompt for a single Y/N keypress. Returns $true for Y and $false for N; any
-# other key prints $Invalid and asks again. Reads one keystroke (no Enter), or a
-# line when input is redirected (so a scripted/piped run can't hang).
-function Read-YesNo {
-    param(
-        [Parameter(Mandatory)][string]$Prompt,
-        [Parameter(Mandatory)][string]$Invalid
-    )
-    while ($true) {
-        Write-Host $Prompt -ForegroundColor Cyan
-        $key = ""
-        if ([Console]::IsInputRedirected) {
-            $line = [Console]::In.ReadLine()
-            if ($null -eq $line) { return $false }   # no more input: decline, don't hang
-            $key = $line.Trim().ToUpperInvariant()
-        } else {
-            try {
-                $key = [Console]::ReadKey($true).Key.ToString().ToUpperInvariant()
-                Write-Host $key
-            } catch {
-                # No console (e.g. ISE or remoting): read a line instead.
-                $line = Read-Host
-                if (-not $line) { return $false }
-                $key = $line.Trim().ToUpperInvariant()
-            }
-        }
-        if ($key -eq "Y") { return $true }
-        if ($key -eq "N") { return $false }
-        Write-Host $Invalid -ForegroundColor Red
-        Write-Host ""
-    }
-}
-
-# Show the risk warning and require an explicit Y. Returns $true to continue.
-function Confirm-RiskWarning {
-    Write-Host ""
-    Write-Host "USE AT YOUR OWN RISK.  I AM NOT RESPONSIBLE IF THE SCRIPT RESULTS IN A BRICKED DEVICE!" -ForegroundColor Yellow
-    Write-Host ""
-    Write-Host "I've tested the script myself, but like any script that uses exploits, there's always a"
-    Write-Host "small risk of a boot loop or other unrecoverable error happening.  You agree by using the"
-    Write-Host "script that you have read and understand this warning."
-    Write-Host ""
-    return Read-YesNo `
-        -Prompt "Press [Y] to acknowledge and continue or [N] to exit." `
-        -Invalid "Invalid key, please choose [Y] to acknowledge the warning and continue or [N] to exit."
-}
-
-# ---------------------------------------------------------------------------
-# Dependency bootstrap. For each tool we first look for one that is already
-# present (on PATH, in JAVA_HOME, or in an installed Android SDK); we only
-# download into <script>\deps\ when nothing usable exists.
-# ---------------------------------------------------------------------------
 $script:DepsDir = Join-Path $PSScriptRoot "deps"
 
-function Download-File {
-    param([string]$Url, [string]$OutFile)
-    New-Item -ItemType Directory -Force -Path (Split-Path $OutFile -Parent) | Out-Null
-    Write-Notice "downloading $(Split-Path $OutFile -Leaf) ..."
-    $tmp = "$OutFile.download"
-    $prev = $ProgressPreference
-    $ProgressPreference = 'SilentlyContinue'
-    try { Invoke-WebRequest -Uri $Url -OutFile $tmp -UseBasicParsing } finally { $ProgressPreference = $prev }
-    Move-Item -LiteralPath $tmp -Destination $OutFile -Force
-}
-
-function Download-Base64File {
-    param([string]$Url, [string]$OutFile, [string]$DisplayName = "")
-    New-Item -ItemType Directory -Force -Path (Split-Path $OutFile -Parent) | Out-Null
-    $label = if ($DisplayName) { $DisplayName } else { Split-Path $OutFile -Leaf }
-    Write-Notice "downloading $label ..."
-    $prev = $ProgressPreference
-    $ProgressPreference = 'SilentlyContinue'
-    try { $response = Invoke-WebRequest -Uri $Url -UseBasicParsing } finally { $ProgressPreference = $prev }
-    $encoded = if ($response.Content -is [byte[]]) {
-        [Text.Encoding]::ASCII.GetString($response.Content)
-    } else {
-        [string]$response.Content
-    }
-    try { $bytes = [Convert]::FromBase64String($encoded) } catch { throw "Could not decode the download from $Url." }
-    $tmp = "$OutFile.download"
-    [IO.File]::WriteAllBytes($tmp, $bytes)
-    Move-Item -LiteralPath $tmp -Destination $OutFile -Force
-}
-
-# --- find-what-already-exists helpers (return a path, or $null) ---
-
-function Get-AdbPath {
-    $cmd = Get-Command adb.exe -ErrorAction SilentlyContinue
-    if ($cmd) { return $cmd.Source }
-    $local = Join-Path $script:DepsDir "platform-tools\adb.exe"
-    if (Test-Path -LiteralPath $local) { return $local }
-    foreach ($root in @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, (Join-Path $env:LOCALAPPDATA "Android\Sdk"))) {
-        if ($root) {
-            $p = Join-Path $root "platform-tools\adb.exe"
-            if (Test-Path -LiteralPath $p) { return $p }
-        }
-    }
-    return $null
-}
-
-function Get-JavaPath {
-    $cands = @()
-    if ($env:JAVA_HOME) { $cands += (Join-Path $env:JAVA_HOME "bin\java.exe") }
-    $cands += @(Get-Command java.exe -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
-    $cands += @(Get-ChildItem "C:\Program Files\*\bin\java.exe" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
-    $cands += @(Get-ChildItem "C:\Program Files (x86)\*\bin\java.exe" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
-    $cands += (Join-Path $script:DepsDir "jre\bin\java.exe")
-    return ($cands | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1)
-}
-
-function Get-ApksigJar {
-    $local = Join-Path $script:DepsDir "apksig.jar"
-    if (Test-Path -LiteralPath $local) { return $local }
-    # An installed Android SDK's apksigner.jar works just as well.
-    $roots = @($env:ANDROID_HOME, $env:ANDROID_SDK_ROOT, (Join-Path $env:LOCALAPPDATA "Android\Sdk"), $SdkRoot) |
-        Where-Object { $_ }
-    foreach ($root in $roots) {
-        $bt = Join-Path $root "build-tools"
-        if (-not (Test-Path -LiteralPath $bt)) { continue }
-        $hit = Get-ChildItem $bt -Directory -ErrorAction SilentlyContinue |
-            Sort-Object { try { [version]($_.Name -replace '[^0-9.].*$', '') } catch { [version]'0.0' } } -Descending |
-            ForEach-Object { Join-Path $_.FullName "lib\apksigner.jar" } |
-            Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-        if ($hit) { return $hit }
-    }
-    return $null
-}
-
-# --- ensure-available: use what exists, download only what is missing ---
-
-function Ensure-Adb {
-    $adb = Get-AdbPath
-    if ($adb) {
-        Write-Host "adb:    $adb"
-        $env:PATH = "$(Split-Path $adb -Parent);$env:PATH"
-        return
-    }
-    Write-Notice "adb not found; fetching Android platform-tools ..."
-    $zip = Join-Path $script:DepsDir "platform-tools.zip"
-    Download-File "https://dl.google.com/android/repository/platform-tools-latest-windows.zip" $zip
-    Expand-Archive -LiteralPath $zip -DestinationPath $script:DepsDir -Force
-    Remove-Item -LiteralPath $zip -Force
-    $dir = Join-Path $script:DepsDir "platform-tools"
-    if (-not (Test-Path -LiteralPath (Join-Path $dir "adb.exe"))) { throw "Could not obtain adb (platform-tools download failed)." }
-    Write-Host "adb:    $(Join-Path $dir 'adb.exe')  (downloaded)"
-    $env:PATH = "$dir;$env:PATH"
-}
-
-function Ensure-Java {
-    $java = Get-JavaPath
-    if ($java) {
-        Write-Host "Java:   $java"
-        $env:PATH = "$(Split-Path $java -Parent);$env:PATH"
-        return
-    }
-    Write-Notice "Java not found; fetching a JRE ..."
-    $zip = Join-Path $script:DepsDir "jre.zip"
-    Download-File "https://api.adoptium.net/v3/binary/latest/21/ga/windows/x64/jre/hotspot/normal/eclipse" $zip
-    $tmp = Join-Path $script:DepsDir "jre-extract"
-    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
-    Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
-    Remove-Item -LiteralPath $zip -Force
-    $inner = Get-ChildItem $tmp -Directory | Select-Object -First 1
-    $dir = Join-Path $script:DepsDir "jre"
-    Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
-    if ($inner) { Move-Item -LiteralPath $inner.FullName -Destination $dir -Force }
-    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
-    if (-not (Test-Path -LiteralPath (Join-Path $dir "bin\java.exe"))) { throw "Could not obtain Java (JRE download failed)." }
-    Write-Host "Java:   $(Join-Path $dir 'bin\java.exe')  (downloaded)"
-    $env:PATH = "$dir\bin;$env:PATH"
-}
-
-function Ensure-Apksig {
-    $jar = Get-ApksigJar
-    if ($jar) { Write-Host "apksig: $jar"; return $jar }
-    Write-Notice "apksig not found; fetching it ..."
-    $jar = Join-Path $script:DepsDir "apksig.jar"
-    Download-File "https://dl.google.com/dl/android/maven2/com/android/tools/build/apksig/8.7.3/apksig-8.7.3.jar" $jar
-    Write-Host "apksig: $jar  (downloaded)"
-    return $jar
-}
-
-# A Python runtime (the provisioner is a Python program; Windows has no built-in).
-function Get-PythonPath {
-    $cands = @()
-    $cands += @(Get-Command python.exe -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
-    $cands += @(Get-Command python3.exe -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
-    $cands += (Join-Path $script:DepsDir "python\python.exe")
-    foreach ($c in $cands) {
-        if (-not $c) { continue }
-        if ($c -match '\\WindowsApps\\') { continue }   # Microsoft Store alias stub (0-byte)
-        if (-not (Test-Path -LiteralPath $c)) { continue }
-        try { if ((Get-Item -LiteralPath $c).Length -le 0) { continue } } catch { continue }
-        return $c
-    }
-    return $null
-}
-
-function Ensure-Python {
-    $dir = Join-Path $script:DepsDir "python"
-    $py = Get-PythonPath
-    if (-not $py) {
-        Write-Notice "Python not found; fetching a portable Python ..."
-        $zip = Join-Path $script:DepsDir "python.zip"
-        Download-File "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip" $zip
-        Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
-        Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
-        Remove-Item -LiteralPath $zip -Force
-        $py = Join-Path $dir "python.exe"
-        if (-not (Test-Path -LiteralPath $py)) { throw "Could not obtain Python." }
-        Write-Host "Python: $py  (downloaded)"
-    } else {
-        Write-Host "Python: $py"
-    }
-    # The embeddable build pins sys.path via a python*._pth file, so the
-    # provisioner's sibling imports (meta_debloat_components, portal_targets)
-    # would not resolve. Add its folder to the ._pth (system Pythons don't
-    # have this file, so this is a no-op for them).
-    if ((Split-Path $py -Parent) -eq $dir) {
-        $pth = Get-ChildItem $dir -Filter "python*._pth" -File -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($pth) {
-            $toolsDir = Join-Path $ToolRoot "tools"
-            $content = [IO.File]::ReadAllText($pth.FullName)
-            if ($content -notmatch [regex]::Escape($toolsDir)) {
-                [IO.File]::AppendAllText($pth.FullName, "`r`n$toolsDir`r`n")
-            }
-        }
-    }
-    return $py
-}
-
-# The published simpleperf binary: exact size, SHA-256 and ELF magic. A partial
-# file left by an interrupted download fails this, so it is fetched again.
-function Test-SimpleperfBinary {
-    param([string]$Path)
-    if (-not (Test-Path -LiteralPath $Path)) { return $false }
-    if ((Get-Item -LiteralPath $Path).Length -ne 4106416) { return $false }
-    $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
-    if ($hash -ne "7EB29ECBA8AE792397BD8C1B0FCD874FED0DC4C44D0CF9CB284E948F80CFE7E5") { return $false }
-    $magic = New-Object byte[] 4
-    $stream = [IO.File]::OpenRead($Path)
-    try { $magicRead = $stream.Read($magic, 0, 4) } finally { $stream.Close() }
-    return $magicRead -eq 4 -and $magic[0] -eq 0x7F -and $magic[1] -eq 0x45 -and $magic[2] -eq 0x4C -and $magic[3] -eq 0x46
-}
-
-function Ensure-Simpleperf {
-    # The exploit needs simpleperf (arm64 Android binary) for KASLR discovery.
-    # The bundled copy is always the one used, even when a real NDK is installed:
-    # deps\ndk holds only this binary, so it must never become the NDK a build
-    # uses. The provisioner takes the path from PORTAL_SIMPLEPERF and still finds
-    # a real NDK for builds through ANDROID_NDK_HOME, ANDROID_NDK_ROOT, NDK or
-    # the SDK.
-    $bundledNdk = Join-Path $script:DepsDir "ndk"
-    $expected = Join-Path $bundledNdk "simpleperf\bin\android\arm64\simpleperf"
-    if (Test-SimpleperfBinary $expected) {
-        Write-Host "simpleperf: $expected"
-    } else {
-        if (Test-Path -LiteralPath $expected) {
-            Write-Notice "simpleperf is damaged; fetching a fresh copy ..."
-        } else {
-            Write-Notice "simpleperf not found; fetching from AOSP prebuilts ..."
-        }
-        $dir = Join-Path $bundledNdk "simpleperf\bin\android\arm64"
-        New-Item -ItemType Directory -Force -Path $dir | Out-Null
-        $tmpFile = Join-Path $script:DepsDir "simpleperf.download"
-        Download-Base64File "https://android.googlesource.com/platform/prebuilts/simpleperf/+/refs/tags/ndk-r28c/bin/android/arm64/simpleperf?format=TEXT" $tmpFile -DisplayName "simpleperf"
-        if (-not (Test-SimpleperfBinary $tmpFile)) {
-            $actualSha256 = (Get-FileHash -LiteralPath $tmpFile -Algorithm SHA256).Hash
-            $size = (Get-Item -LiteralPath $tmpFile).Length
-            Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue
-            throw "simpleperf download failed verification (sha256=$actualSha256 size=$size)."
-        }
-        Move-Item -LiteralPath $tmpFile -Destination $expected -Force
-        Write-Host "simpleperf: $expected  (downloaded)"
-    }
-    $env:PORTAL_SIMPLEPERF = $expected
-}
-
-function Get-AndroidSdkRoot {
-    # An explicit -SdkRoot wins, then the environment, then the user's home
-    # folders, then the Windows default. The provisioner also reads the
-    # environment and home folders, but not -SdkRoot or %LOCALAPPDATA%. The child
-    # names use forward slashes so the home folders also resolve on Linux.
-    $roots = @($SdkRoot, $env:ANDROID_SDK_ROOT, $env:ANDROID_HOME)
-    $homeDir = if ($env:USERPROFILE) { $env:USERPROFILE } elseif ($env:HOME) { $env:HOME } else { $null }
-    if ($homeDir) {
-        $roots += @(
-            (Join-Path $homeDir "Android/Sdk"),
-            (Join-Path $homeDir "Android/sdk"),
-            (Join-Path $homeDir "android-sdk")
-        )
-    }
-    if ($env:LOCALAPPDATA) { $roots += (Join-Path $env:LOCALAPPDATA "Android/Sdk") }
-    foreach ($root in $roots) {
-        if ($root -and (Test-Path -LiteralPath $root)) { return $root }
-    }
-    return $null
-}
-
-function Test-AnyFile {
-    param([string]$Directory, [string[]]$Names)
-    foreach ($name in $Names) {
-        $path = Join-Path $Directory $name
-        if (Test-Path -LiteralPath $path) { return $path }
-    }
-    return $null
-}
-
-function Format-CheckLine {
-    param([bool]$Found, [string]$Label, [string]$Path)
-    $mark = if ($Found) { "[x]" } else { "[ ]" }
-    if ($Found -and $Path) { return ("  {0} {1}    {2}" -f $mark, $Label, $Path) }
-    return ("  {0} {1}" -f $mark, $Label)
-}
 
 function Assert-RebuildToolchain {
     $sdk = Get-AndroidSdkRoot
@@ -554,7 +231,6 @@ function Assert-RebuildToolchain {
         "  [x] Python",
         "  [x] Java runtime (JRE)",
         "  [x] apksig",
-        "  [x] simpleperf",
         "",
         "-Rebuild needs these on the build host:",
         (Format-CheckLine ([bool]$makePath) "GNU Make" $makePath),
@@ -568,165 +244,13 @@ function Assert-RebuildToolchain {
         "",
         "The native payloads are built with the NDK's linux-x86_64 toolchain. This",
         "Windows launcher only has Windows tools, so -Rebuild cannot run the build",
-        "here. Build on a Linux host (WSL counts) by running the provisioner there,",
+        "here. Build on a Linux host (WSL counts) with the Makefiles under",
+        "portal-root-kiosk-satellite-main (exploit-corepattern and uid1000-helper),",
         "then run OpenPortal without -Rebuild to use the prebuilt payloads."
     )
     throw ($lines -join [Environment]::NewLine)
 }
 
-# adb is always needed. The other tools are fetched only when a selected phase
-# uses them, so a Google-stack or Play-Store run does not depend on downloads it
-# never touches.
-function Bootstrap-Deps {
-    param([string[]]$Needs = @("java", "python", "apksig", "simpleperf"))
-    Write-Phase "Checking tools"
-    Ensure-Adb
-    if ($Needs -contains "java") { Ensure-Java }
-    if ($Needs -contains "python") { $script:PythonExe = Ensure-Python }
-    if ($Needs -contains "apksig") { $null = Ensure-Apksig }
-    if ($Needs -contains "simpleperf") { Ensure-Simpleperf }
-    Write-Ok "tools ready"
-}
-
-function Get-DeviceArgs {
-    if ($script:Serial) { return @("-s", $script:Serial) }
-    return @()
-}
-
-# Run adb with the selected device. Throws on non-zero exit. Native stderr (e.g.
-# adb pull's progress line) is tolerated: with $ErrorActionPreference=Stop it
-# would otherwise surface as a terminating NativeCommandError even on success.
-function Invoke-Adb {
-    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
-    $all = @()
-    $all += Get-DeviceArgs
-    $all += $AdbArgs
-    $prev = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $out = @(& adb @all 2>&1 | ForEach-Object { "$_" })
-    } finally {
-        $ErrorActionPreference = $prev
-    }
-    $code = $LASTEXITCODE
-    $text = ($out -join [Environment]::NewLine)
-    if ($code -ne 0) {
-        throw "adb $($AdbArgs -join ' ') failed ($code): $text"
-    }
-    return $text.Trim()
-}
-
-# Run adb, returning output + exit code without throwing.
-function Invoke-AdbQuiet {
-    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
-    $all = @()
-    $all += Get-DeviceArgs
-    $all += $AdbArgs
-    $prev = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        $out = @(& adb @all 2>&1 | ForEach-Object { "$_" })
-    } finally {
-        $ErrorActionPreference = $prev
-    }
-    return [pscustomobject]@{ Output = (($out -join [Environment]::NewLine).Trim()); Code = $LASTEXITCODE }
-}
-
-# Pick the USB serial if -Serial was not given.
-function Resolve-Serial {
-    if ($script:Serial) {
-        $state = (Invoke-AdbQuiet get-state).Output
-        if ($state -ne "device") {
-            throw "Serial '$($script:Serial)' is not ready (state: '$state'). Enable USB debugging and replug."
-        }
-        return
-    }
-    $devices = @()
-    foreach ($line in ((Invoke-AdbQuiet devices).Output -split "`r?`n")) {
-        if ($line -match "^(\S+)\s+device\b") { $devices += $Matches[1] }
-    }
-    $usb = $devices | Where-Object { $_ -notmatch ":" } | Select-Object -First 1
-    if (-not $usb) { $usb = $devices | Select-Object -First 1 }
-    if (-not $usb) {
-        throw "No adb device. Enable Developer options + USB debugging, replug, and accept the prompt on the Portal."
-    }
-    $script:Serial = $usb
-}
-
-function Get-PortalIp {
-    if ($script:PortalIp) { return $script:PortalIp }
-    $out = (Invoke-AdbQuiet shell "ip -4 addr show wlan0").Output
-    if ($out -match "inet (\d+\.\d+\.\d+\.\d+)") {
-        $script:PortalIp = $Matches[1]
-        return $script:PortalIp
-    }
-    return $null
-}
-
-# True when persist.adb.tcp.port=5555 AND a shell works over adb connect.
-function Test-RecoveryChannel {
-    $prop = (Invoke-AdbQuiet shell getprop persist.adb.tcp.port).Output
-    if ($prop -ne "5555") { return $false }
-    $ip = Get-PortalIp
-    if (-not $ip) { return $false }
-    # adb writes to stderr when the TCP device is offline; under
-    # $ErrorActionPreference=Stop that would throw and defeat the retry loop.
-    $prev = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    try {
-        & adb connect "${ip}:5555" 2>&1 | Out-Null
-        $id = (& adb -s "${ip}:5555" shell id 2>&1 | Out-String)
-    } finally { $ErrorActionPreference = $prev }
-    return ($id -match "uid=2000")
-}
-
-# Like Test-RecoveryChannel but tolerant of the channel still coming up: after a
-# reboot (or a factory reset) wlan0/adbd-5555 can take a little while, so retry.
-function Wait-RecoveryChannel {
-    param([int]$TimeoutSeconds = 120)
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    while ($true) {
-        if (Test-RecoveryChannel) { return $true }
-        if ((Get-Date) -ge $deadline) { return $false }
-        $script:PortalIp = $null   # re-read the IP each time (it may appear late)
-        Start-Sleep -Seconds 5
-    }
-}
-
-# True if the file begins with the ZIP/APK magic "PK" (browsers sometimes save
-# APKs without an extension, and download pages save HTML instead).
-function Test-IsZip([string]$Path) {
-    try {
-        $fs = [IO.File]::OpenRead($Path)
-        try {
-            $b = New-Object byte[] 2
-            if ($fs.Read($b, 0, 2) -lt 2) { return $false }
-        } finally { $fs.Close() }
-        return ($b[0] -eq 0x50 -and $b[1] -eq 0x4B)
-    } catch { return $false }
-}
-
-# Newest file matching a wildcard in a directory (by LastWriteTime), or $null.
-# A .apk filter also matches an APK saved without an extension (browsers drop it);
-# other filters require their exact extension. Only real zip/APK files count.
-function Get-NewestFile {
-    param([string]$Directory, [string]$Filter)
-    if (-not $Directory -or -not (Test-Path -LiteralPath $Directory)) { return $null }
-    $isApkFilter = $Filter -match '\.apk$'
-    $base = $Filter -replace '\.(apk|apkm|xapk)$', ''
-    $hit = Get-ChildItem -LiteralPath $Directory -File -ErrorAction SilentlyContinue |
-        Where-Object {
-            $n = $_.Name
-            $match = $n -like $Filter
-            if (-not $match -and $isApkFilter) {
-                $match = ($n -like $base) -and ($n -notmatch '\.(apk|apkm|xapk)$')
-            }
-            $match -and (Test-IsZip $_.FullName)
-        } |
-        Sort-Object LastWriteTime -Descending | Select-Object -First 1
-    if ($hit) { return $hit.FullName }
-    return $null
-}
 
 # Highest-version com.google.android.gms_<x.y.z>* in a directory (not mtime).
 function Get-NewestGms {
@@ -744,163 +268,12 @@ function Get-NewestGms {
     return $best
 }
 
-function Test-PackageInstalled {
-    param([string]$Package)
-    $out = (Invoke-AdbQuiet shell pm list packages $Package).Output
-    # Match the whole line: "pm list packages <x>" filters by substring, so
-    # com.google.android.gsf would otherwise also match com.google.android.gsf.login.
-    foreach ($line in ($out -split "`r?`n")) {
-        if ($line.Trim() -eq "package:$Package") { return $true }
-    }
-    return $false
-}
-
-# Install a single APK (upgrade in place), then confirm the package exists.
-function Install-Apk {
-    param([string]$Path, [string]$Package)
-    if (-not (Test-Path -LiteralPath $Path)) { throw "Missing APK for ${Package}: $Path" }
-    Write-Host "install $Package  <- $(Split-Path $Path -Leaf)"
-    Invoke-Adb install -r $Path | Write-Host
-    if (-not (Test-PackageInstalled $Package)) {
-        throw "Install reported success but $Package is not present"
-    }
-}
-
-# Meta's FacebookAppVerifier rejects every app not signed by Facebook. Disable it
-# so installs go through: the framework verifier setting, adb-install
-# verification, and Meta's own verifier package (com.facebook.appverifier), which
-# gates app-initiated Play Store installs. Harmless to re-run.
-function Disable-AppVerifier {
-    $cur = (Invoke-AdbQuiet shell settings get global package_verifier_enable).Output
-    if ($cur -ne "0") {
-        Write-Host "disabling package verifier (was $cur)"
-        Invoke-Adb shell settings put global package_verifier_enable 0 | Out-Null
-    }
-    $adbcur = (Invoke-AdbQuiet shell settings get global verifier_verify_adb_installs).Output
-    if ($adbcur -ne "0") {
-        Write-Host "disabling adb-install verification (was $adbcur)"
-        Invoke-Adb shell settings put global verifier_verify_adb_installs 0 | Out-Null
-    }
-    $disabled = (Invoke-AdbQuiet shell "pm list packages -d -u | grep com.facebook.appverifier").Output
-    if ($disabled -notmatch 'com\.facebook\.appverifier') {
-        Write-Host "disabling Meta's app verifier (com.facebook.appverifier)"
-        Invoke-Adb shell pm disable-user --user 0 com.facebook.appverifier | Out-Null
-    }
-}
-
-# What to do when the Portal is not reachable over ADB. The Portal does not keep
-# ADB on across reboots (Meta's ADB switch turns itself off at boot), so this is
-# common while the exploit is rebooting the device.
-function Write-AdbRecoveryHint {
-    Write-Host ""
-    Write-Notice "The Portal is not reachable over ADB. The Portal does not keep ADB enabled"
-    Write-Notice "across reboots, so after each reboot you may need to:"
-    Write-Notice "  1. On the Portal: Settings -> Debug -> ADB Enabled (turn it back on)."
-    Write-Notice "  2. Tap Allow if an 'Allow USB debugging?' prompt appears."
-    Write-Notice "  3. If it still will not reconnect, run:  adb -d tcpip 5555"
-    Write-Notice "Then re-run OpenPortal; it resumes where it left off."
-}
-
-# Wait until the Portal is connected AND finished booting (sys.boot_completed=1).
-# Returns $true when ready, $false on timeout. A device whose adbd is up but is
-# still booting would otherwise pass Resolve-Serial, then fail inside the exploit.
-function Wait-PortalReady {
-    param([int]$TimeoutSeconds = 120)
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    $toldUnauthorized = $false
-    while ($true) {
-        $state = (Invoke-AdbQuiet get-state).Output
-        if ($state -eq "device") {
-            if ((Invoke-AdbQuiet shell getprop sys.boot_completed).Output -eq "1") { return $true }
-        } elseif ($state -eq "unauthorized" -and -not $toldUnauthorized) {
-            Write-Notice "On the Portal's screen, tap 'Allow' on the 'Allow USB debugging?' prompt."
-            $toldUnauthorized = $true
-        }
-        if ((Get-Date) -ge $deadline) { return $false }
-        Start-Sleep -Seconds 3
-    }
-}
-
-# Run the provisioner, streaming its output and saving it to
-# <LogDir>\provisioner.log (so the log folder is never empty). Returns its exit code.
-function Invoke-Provisioner {
-    param([string[]]$PyArgs, [string]$LogDir)
-    $logFile = Join-Path $LogDir "provisioner.log"
-    # Write UTF-8 throughout (Tee-Object would mix encodings with a pre-written header).
-    $writer = New-Object System.IO.StreamWriter($logFile, $false, (New-Object System.Text.UTF8Encoding($false)))
-    $prev = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'   # native stderr must not become a terminating error
-    $seen = New-Object System.Collections.Generic.List[string]
-    try {
-        $writer.WriteLine("# OpenPortal provisioner run $(Get-Date -Format o)")
-        & $script:PythonExe @PyArgs 2>&1 | ForEach-Object {
-            $line = "$_"
-            $seen.Add($line)
-            # Keep the provisioner's stderr (its banner and PROVISION_ERROR) red, as before.
-            if ($_ -is [System.Management.Automation.ErrorRecord]) {
-                Write-Host $line -ForegroundColor Red
-            } else {
-                Write-Host $line
-            }
-            $writer.WriteLine($line)
-        }
-    } finally {
-        $writer.Dispose()
-        $ErrorActionPreference = $prev
-    }
-    # The reason the provisioner prints when it stops, so a caller can show it
-    # rather than only pointing at the log file.
-    $reason = ($seen | Where-Object { $_ -match '^PROVISION_ERROR:' } | Select-Object -Last 1)
-    if (-not $reason) { $reason = ($seen | Where-Object { $_.Trim() } | Select-Object -Last 1) }
-    return [pscustomobject]@{ Code = $LASTEXITCODE; Error = "$reason" }
-}
-
-# The prebuilt files a --skip-build run needs. The provisioner builds them only
-# when it is NOT passed --skip-build, so a downloaded bundle has to contain them
-# all: the exploit and its sentinel, plus the UID-1000 helper, boot hook and
-# runtime APK that the wireless-ADB and permission-grant steps install. A bundle
-# that ships only the first two leaves those steps failing mid-run.
-function Assert-BuildOutputs {
-    $required = @(
-        (Join-Path $ToolRoot "exploit\build\preload-portal-aloha-1041515800015050.so"),
-        (Join-Path $ToolRoot "exploit-sentinel\build\portal-exploit-sentinel.apk"),
-        (Join-Path $ToolRoot "uid1000-helper\build\portal-camera-led-watch-aloha"),
-        (Join-Path $ToolRoot "uid1000-helper\build\portal-uid1000-hook-aloha.bin"),
-        (Join-Path $ToolRoot "uid1000-helper\build\portal-uid1000-runtime.apk")
-    )
-    $missing = @($required | Where-Object { -not (Test-Path -LiteralPath $_) })
-    if ($missing.Count -gt 0) {
-        $list = ($missing | ForEach-Object { "    $_" }) -join [Environment]::NewLine
-        throw ("Missing prebuilt file(s) needed by this run:`n$list`n" +
-               "Run the provisioner on a Linux build host (WSL counts) without --skip-build to build them, " +
-               "or restore them from the release bundle.")
-    }
-}
 
 # The log folder for the phase that is running. Every phase gets a fresh one, and
 # any failure -- even one that happens before the provisioner starts -- is written
 # into it, so a failed run always leaves something to read.
 $script:LogDir = $null
 
-function New-LogDir {
-    $dir = Join-Path $LogRoot (Get-Date -Format "yyyyMMdd-HHmmss")
-    New-Item -ItemType Directory -Force -Path $dir | Out-Null
-    $script:LogDir = $dir
-    Write-Host "Logs:          $dir"
-    return $dir
-}
-
-# Append an error to the current log folder (it is already on the console). Falls
-# back to a fresh folder if the failure happened before a phase made one.
-function Write-RunError {
-    param([string]$Message)
-    try {
-        if (-not $script:LogDir) { $null = New-LogDir }
-        $line = "{0}  ERROR  {1}" -f (Get-Date -Format o), $Message
-        Add-Content -LiteralPath (Join-Path $script:LogDir 'error.log') -Value $line
-        Write-Host "See $($script:LogDir)\error.log" -ForegroundColor DarkGray
-    } catch { }
-}
 
 # ---------------------------------------------------------------------------
 # Phase 1 - root exploit + TCP 5555 recovery channel
@@ -928,6 +301,17 @@ function Invoke-Phase1 {
         return
     }
 
+    # This phase needs the Portal on Wi-Fi: the recovery channel it sets up rides on the
+    # Wi-Fi address, and the check after the run needs that address too. A Portal with no
+    # address is stopped here, with the question put on its own screen.
+    if (-not (Get-PortalIp)) {
+        if (-not (Show-PortalNeedsWifi)) {
+            throw ("The run was stopped: this step needs the Portal on a Wi-Fi network. " +
+                   "Join a Wi-Fi network on the Portal, then run the script again.")
+        }
+        $script:PortalIp = $null
+    }
+
     # This launcher always uses the prebuilt payloads; the provisioner is passed
     # --skip-build below.
     Assert-BuildOutputs
@@ -938,6 +322,10 @@ function Invoke-Phase1 {
     $pyArgs = @($provisioner, "--serial", $script:Serial, "--persistent-wireless-adb",
                 "--attempts", $Attempts, "--log-dir", $logDir)
     $pyArgs += "--skip-build"
+    # The provisioner ticks this phase's five steps on the Portal's checklist, counts
+    # the Portal down before each restart and shows the checklist again right after
+    # it, so it needs the app's package.
+    if ($script:SetupScreenLive) { $pyArgs += @("--screen-package", $script:SetupScreenPackage, "--screen-steps") }
 
     $r = Invoke-Provisioner -PyArgs $pyArgs -LogDir $logDir
     if ($r.Code -ne 0) {
@@ -1007,6 +395,7 @@ function Invoke-Phase2 {
         Write-Host ("{0,-11} {1}" -f $pair.n, (Split-Path $pair.p -Leaf))
     }
 
+    Set-SetupScreenStep -Phase 2 -Key "framework" -State "active"
     # The stub's com.google.android.gsf.gservices authority collides with real GSF.
     if (Test-PackageInstalled "com.portal.gsfstub") {
         Write-Notice "Removing GSF stub (com.portal.gsfstub)"
@@ -1025,8 +414,10 @@ function Invoke-Phase2 {
     } else {
         Install-Apk $gsfLogin "com.google.android.gsf.login"
     }
+    Set-SetupScreenStep -Phase 2 -Key "framework" -State "done"
 
     # GMS: skip only when the wanted version is already installed.
+    Set-SetupScreenStep -Phase 2 -Key "services" -State "active"
     $wantGms = if ($gms -match "com\.google\.android\.gms_(\d+\.\d+\.\d+)") { $Matches[1] } else { "" }
     $haveGms = ""
     if (Test-PackageInstalled "com.google.android.gms") {
@@ -1038,7 +429,9 @@ function Invoke-Phase2 {
     } else {
         Install-Apk $gms "com.google.android.gms"
     }
+    Set-SetupScreenStep -Phase 2 -Key "services" -State "done"
 
+    Set-SetupScreenStep -Phase 2 -Key "store" -State "active"
     if (Test-PackageInstalled "com.android.vending") {
         Write-Host "com.android.vending already installed; leaving it"
     } else {
@@ -1055,6 +448,7 @@ function Invoke-Phase2 {
         Write-Host "install-multiple com.android.vending  <- $($parts.Count) apk(s)"
         Invoke-Adb install-multiple @parts | Write-Host
     }
+    Set-SetupScreenStep -Phase 2 -Key "store" -State "done"
 
     foreach ($pkg in @("com.google.android.gsf", "com.google.android.gsf.login", "com.google.android.gms", "com.android.vending")) {
         if (-not (Test-PackageInstalled $pkg)) { throw "Phase 2 did not verify: $pkg not installed" }
@@ -1099,10 +493,15 @@ function Invoke-Phase3 {
     Write-Host "Grant cert of: $GrantPackages"
     Write-Notice "This injects Google's cert as a PERMISSION-capable past signature of the framework, then reboots."
 
+    Set-SetupScreenStep -Phase 3 -Key "grant" -State "active"
     $pyArgs = @($provisioner, "--serial", $script:Serial, "--permission-grants",
                 "--permission-grant-packages", $GrantPackages,
                 "--attempts", $Attempts, "--log-dir", $logDir)
     $pyArgs += "--skip-build"
+    # This run restarts the Portal too: the provisioner counts it down and puts the
+    # checklist back after each restart. Phase 1 owns the five root-work steps, so
+    # this one ticks none of them.
+    if ($script:SetupScreenLive) { $pyArgs += @("--screen-package", $script:SetupScreenPackage) }
 
     $r = Invoke-Provisioner -PyArgs $pyArgs -LogDir $logDir
     if ($r.Code -ne 0) {
@@ -1111,7 +510,9 @@ function Invoke-Phase3 {
                "If the Portal is boot-looping, recover with: adb connect <ip>:5555 ; " +
                "`"$script:PythonExe`" `"$provisioner`" --serial <ip>:5555 --permission-grants-restore --skip-build")
     }
+    Set-SetupScreenStep -Phase 3 -Key "grant" -State "done"
 
+    Set-SetupScreenStep -Phase 3 -Key "check" -State "active"
     $script:PortalIp = $null
     if (-not (Wait-PortalReady -TimeoutSeconds 180)) {
         Write-AdbRecoveryHint
@@ -1120,6 +521,7 @@ function Invoke-Phase3 {
     $boot = (Invoke-AdbQuiet shell getprop sys.boot_completed).Output
     if ($boot -ne "1") { throw "Phase 3 did not verify: sys.boot_completed=$boot" }
     Write-Host (Invoke-AdbQuiet shell "dumpsys package android | grep -i 'past signatures'").Output
+    Set-SetupScreenStep -Phase 3 -Key "check" -State "done"
     Write-Ok "Phase 3 ran and the device booted. (Launching the Play Store and signing in are manual, after Phase 4.)"
 }
 
@@ -1138,12 +540,15 @@ function Invoke-Phase4 {
     # Meta's FacebookAppVerifier rejects every app not signed by Facebook, so the
     # Play Store (and Aurora) cannot install anything until Android is told to
     # skip that check. (Phase 2 already did this for the stack installs.)
+    Set-SetupScreenStep -Phase 4 -Key "allow" -State "active"
     Disable-AppVerifier
     if ((Invoke-AdbQuiet shell settings get global package_verifier_enable).Output -ne "0") {
         throw "could not disable the package verifier"
     }
+    Set-SetupScreenStep -Phase 4 -Key "allow" -State "done"
 
     # Confirm the grant from Phase 3 still holds for the Google apps.
+    Set-SetupScreenStep -Phase 4 -Key "check" -State "active"
     foreach ($pkg in @("com.google.android.gms", "com.android.vending")) {
         $d = (Invoke-AdbQuiet shell dumpsys package $pkg).Output
         if ($d -notmatch "MANAGE_USERS: granted=true") {
@@ -1151,6 +556,7 @@ function Invoke-Phase4 {
         }
         Write-Ok "$pkg MANAGE_USERS granted"
     }
+    Set-SetupScreenStep -Phase 4 -Key "check" -State "done"
 
     Write-Ok "Phase 4 done: the Play Store can install apps and Google Services is privileged."
     Write-Host "Manual: in the Play Store, install Google Home / Photos / YouTube, then sign in through Photos."
@@ -1295,6 +701,10 @@ function Set-PresenceMessengerTrust {
                 "--permission-grant-cert", "$($hostCert.Hex),$ClientCertHex",
                 "--attempts", $Attempts, "--log-dir", $logDir)
     $pyArgs += "--skip-build"
+    # This patch restarts the Portal as well, so the provisioner counts it down and
+    # puts the checklist back after each restart; the five root-work steps stay with
+    # phase 1.
+    if ($script:SetupScreenLive) { $pyArgs += @("--screen-package", $script:SetupScreenPackage) }
     try {
         $r = Invoke-Provisioner -PyArgs $pyArgs -LogDir $logDir
     } finally {
@@ -1328,12 +738,14 @@ function Invoke-Phase5 {
     # cert goes first (so its identity is unchanged and every other Facebook app
     # still trusts it), then the Messenger cert (so Android's duplicate-permission
     # check accepts the install).  This runs regardless of the install answer below.
+    Set-SetupScreenStep -Phase 5 -Key "fix" -State "active"
     $presenceSigs = (Invoke-AdbQuiet shell "dumpsys package com.facebook.alohaservices.presence | grep -i 'past signatures'").Output
     if ($presenceSigs -match [regex]::Escape($knownHash)) {
         Write-Ok "presence already trusts the Messenger cert; skipping the injection."
     } else {
         $null = Set-PresenceMessengerTrust -ClientCertHex $script:MessengerCertHex
     }
+    Set-SetupScreenStep -Phase 5 -Key "fix" -State "done"
 
     # The patch is in place.  Whether to install Messenger itself is the user's
     # call; declining skips only the install, not the patch.
@@ -1344,9 +756,11 @@ function Invoke-Phase5 {
         -Invalid "Invalid key, please type [Y] to install Facebook Messenger on the Portal now or [N] to skip this step."
     if (-not $doInstall) {
         Write-Ok "Skipping the Messenger install.  The patch is applied, so you can install Messenger from the Play Store any time."
+        Set-SetupScreenStep -Phase 5 -Key "install" -State "skipped"
         return
     }
 
+    Set-SetupScreenStep -Phase 5 -Key "install" -State "active"
     # Fetch the actual APK, then make sure it is signed by the cert we trusted.
     # If it is not, re-apply the patch with its real cert before installing.
     $mp = Get-MessengerApk
@@ -1376,7 +790,370 @@ function Invoke-Phase5 {
     if (-not (Test-PackageInstalled "com.facebook.orca")) { throw "com.facebook.orca is not present after install" }
     $d = (Invoke-AdbQuiet shell "dumpsys package com.facebook.orca").Output
     if ($d -match "versionName=([^\s]+)") { Write-Host "Messenger versionName=$($Matches[1])" }
+    Set-SetupScreenStep -Phase 5 -Key "install" -State "done"
     Write-Ok "Phase 5 verified: genuine Messenger installed (no rename/re-sign)."
+}
+
+
+# ---------------------------------------------------------------------------
+# Phase 6 and 7 helpers - the on-device DNS guard (Meta's OTA updates)
+# ---------------------------------------------------------------------------
+$script:DnsGuardPackage = "dev.portal.dnsguard"
+$script:PrivateDnsStateFile = "$env:LOCALAPPDATA\OpenPortal\private-dns.json"
+
+# What the OTA guard is doing after phases 6 and 7, so the closing summary can
+# say what the Portal really is doing: $null when neither phase ran, otherwise
+# $true while Meta's updates are blocked and $false while they are not.
+$script:OtaGuardBlocked = $null
+
+# Set true only where phase 7 checks for itself that the guard is off, so the closing
+# summary can tell a run that turned the guard off from one where the user chose to
+# leave it as it was.
+$script:OtaGuardOff = $false
+
+# True when the user declined the OTA guard before the phases ran, so phase 6 has
+# nothing to check.
+$script:OtaGuardDeclined = $false
+
+# Set by phase 7 to whether the Portal still could not resolve the update name after
+# the guard was turned off, so the closing summary does not claim the updates can
+# reach it when something else is keeping them away.
+$script:OtaNameUnresolved = $false
+
+# True when the Portal cannot resolve the name Meta's updates come from.
+function Test-OtaNameBlocked {
+    $out = (Invoke-AdbQuiet shell "ping -c 1 -W 2 graph.facebook.com").Output
+    return [bool]($out -match '(?i)unknown host')
+}
+
+# True when the guard is set up and blocking the way Phase 6 leaves it: process
+# running, tunnel up, Private DNS off, the guard set as the always-on VPN app, and
+# the update name not resolving.
+function Test-OtaGuardBlocking {
+    if (-not (Test-DnsGuardRunning)) { return $false }
+    if (-not (Test-DnsGuardTunnel)) { return $false }
+    if ((Invoke-AdbQuiet shell settings get global private_dns_mode).Output -ne "off") { return $false }
+    if ((Invoke-AdbQuiet shell settings get secure always_on_vpn_app).Output -ne $script:DnsGuardPackage) { return $false }
+    return (Test-OtaNameBlocked)
+}
+
+# Start the guard in block mode and wait for it to come up. The first start needs
+# the one-time VPN consent, so the Portal shows a system dialog: tap it here when
+# it can be found, and tell the user when it cannot.
+function Start-DnsGuardBlocking {
+    param([int]$TimeoutSeconds = 120)
+    $null = Invoke-AdbQuiet shell "am start -n dev.portal.dnsguard/.MainActivity --es mode block --ez start true"
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $told = $false
+    while ($true) {
+        if ((Test-DnsGuardRunning) -and (Test-DnsGuardTunnel)) { return $true }
+        if (Tap-VpnConsentDialog) {
+            Write-Notice "Tapped Allow on the Portal's VPN connection request."
+        } elseif (-not $told) {
+            Write-Notice "If the Portal is showing a 'Connection request' dialog, tap Allow (or OK) on it now."
+            $told = $true
+        }
+        if ((Get-Date) -ge $deadline) { return $false }
+        Start-Sleep -Seconds 5
+    }
+}
+
+# The settings snapshot Phase 6 saved, or $null when there is none. The snapshot
+# holds the always-on VPN app as well as Private DNS, because the guard takes that
+# setting over too. A snapshot written before the always-on VPN was recorded has no
+# field for it, which reads back as nothing to put back.
+function Read-PrivateDnsState {
+    if (-not (Test-Path -LiteralPath $script:PrivateDnsStateFile)) { return $null }
+    try { return (Get-Content -LiteralPath $script:PrivateDnsStateFile -Raw | ConvertFrom-Json) } catch { return $null }
+}
+
+function Save-PrivateDnsState {
+    param([string]$Mode, [string]$Specifier, [string]$AlwaysOnVpnApp = "",
+          [string]$CreatedAt = "", [switch]$Restored)
+    if (-not $CreatedAt) { $CreatedAt = (Get-Date -Format o) }
+    New-Item -ItemType Directory -Force -Path (Split-Path $script:PrivateDnsStateFile -Parent) | Out-Null
+    $state = [ordered]@{
+        schema            = 2
+        created_at        = $CreatedAt
+        mode              = $Mode
+        specifier         = $Specifier
+        always_on_vpn_app = $AlwaysOnVpnApp
+        restored          = [bool]$Restored
+    }
+    $json = ($state | ConvertTo-Json) + [Environment]::NewLine
+    [IO.File]::WriteAllText($script:PrivateDnsStateFile, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "Private DNS and always-on VPN settings saved: $script:PrivateDnsStateFile"
+}
+
+
+# The five things that have to hold for the guard to count as blocking. Both the
+# setup and the later check report the same way, with their own label in the message.
+function Assert-OtaGuardBlocking {
+    param([string]$Where)
+    $mode = (Invoke-AdbQuiet shell settings get global private_dns_mode).Output
+    $alwaysOn = (Invoke-AdbQuiet shell settings get secure always_on_vpn_app).Output
+    if (-not (Test-DnsGuardRunning)) { throw "$Where did not verify: the DNS guard's process is not running." }
+    if (-not (Test-DnsGuardTunnel)) { throw "$Where did not verify: tun0 is missing, so the guard's VPN is not up." }
+    if ($mode -ne "off") { throw "$Where did not verify: private_dns_mode=$mode (expected off)." }
+    if ($alwaysOn -ne $script:DnsGuardPackage) { throw "$Where did not verify: always_on_vpn_app=$alwaysOn (expected $script:DnsGuardPackage)." }
+    if (-not (Test-OtaNameBlocked)) {
+        throw ("$Where did not verify: the Portal still resolves graph.facebook.com, so Meta's updates are not blocked. " +
+               "The guard's screen on the Portal must read 'Blocking Meta updates', and Private DNS must be off.")
+    }
+    Write-Host "OTA_GUARD_OK guard=running tun0=up private_dns_mode=off always_on_vpn_app=$alwaysOn graph.facebook.com=blocked"
+}
+
+
+# ---------------------------------------------------------------------------
+# The OTA guard - asked about and set up before the phases run
+# ---------------------------------------------------------------------------
+# The guard is set up before phase 1, so every phase that uses the exploit runs with
+# Meta's updates already blocked. Phase 6 itself only checks it is still blocking.
+function Invoke-OtaGuardSetup {
+    Write-Phase "Blocking Meta's OTA updates first (on-device DNS guard)"
+    Resolve-Serial
+    if (-not (Wait-PortalReady -TimeoutSeconds 120)) {
+        Write-AdbRecoveryHint
+        throw "The Portal is not ready (ADB not connected, or still booting)."
+    }
+
+    Write-Host ""
+    Write-Host "The Portal checks with Meta for firmware updates, and a firmware update can undo the exploit."
+    Write-Host "The DNS guard blocks the update names on the Portal itself, so nothing else has to stay switched on."
+    $doBlock = Read-YesNo `
+        -Prompt "Do you want to block Meta's OTA updates with the on-device DNS guard?  Type [Y] to block them now or [N] to leave the updates alone." `
+        -Invalid "Invalid key, please type [Y] to block Meta's OTA updates now or [N] to leave the updates alone."
+    if (-not $doBlock) {
+        $script:OtaGuardDeclined = $true
+        Settle-SetupScreenPhase 6 -Skipped
+        if (Test-OtaGuardBlocking) {
+            Write-Ok "You chose not to change the OTA guard.  It is still blocking Meta's updates."
+            $script:OtaGuardBlocked = $true
+        } else {
+            Write-Ok "Skipping the OTA guard.  Meta's OTA updates are not fully blocked."
+            $script:OtaGuardBlocked = $false
+        }
+        return
+    }
+
+    $mode = (Invoke-AdbQuiet shell settings get global private_dns_mode).Output
+    $alwaysOn = (Invoke-AdbQuiet shell settings get secure always_on_vpn_app).Output
+    if (Test-OtaGuardBlocking) {
+        Write-Ok "The OTA guard is already enabled (guard running, tun0 up, private_dns_mode=off, always-on VPN set, graph.facebook.com blocked); skipping."
+        Settle-SetupScreenPhase 6
+        $script:OtaGuardBlocked = $true
+        return
+    }
+
+    Set-SetupScreenStep -Phase 6 -Key "install" -State "active"
+    $apk = Join-Path $ToolRoot "dns-guard\build\portal-dnsguard.apk"
+    if (-not (Test-Path -LiteralPath $apk)) {
+        throw "Missing the DNS guard APK: $apk  (build it with the dns-guard Makefile on a Linux build host, or restore it from the release bundle.)"
+    }
+
+    # The guard is not signed by Facebook, so Meta's verifier would reject this
+    # install (Phases 2, 4 and 5 already turn it off).
+    Disable-AppVerifier
+    Install-Apk $apk $script:DnsGuardPackage
+    Set-SetupScreenStep -Phase 6 -Key "install" -State "done"
+
+    Set-SetupScreenStep -Phase 6 -Key "enable" -State "active"
+    # Save the settings the guard takes over before changing them, so Phase 7 can put
+    # them back. A snapshot that was saved but not yet restored is never overwritten.
+    $saved = Read-PrivateDnsState
+    if (-not $saved -or $saved.restored) {
+        $specifier = (Invoke-AdbQuiet shell settings get global private_dns_specifier).Output
+        # The guard is about to become the always-on VPN app. What that setting held
+        # before is kept so Phase 7 can put it back; an unset setting, and the guard's
+        # own package name, are both recorded as nothing to put back.
+        $vpnBefore = if (-not $alwaysOn -or $alwaysOn -eq "null" -or $alwaysOn -eq $script:DnsGuardPackage) { "" } else { $alwaysOn }
+        Save-PrivateDnsState -Mode $mode -Specifier $specifier -AlwaysOnVpnApp $vpnBefore
+        if ($vpnBefore) {
+            Write-Notice "The Portal's always-on VPN app was $vpnBefore; it is saved and will be put back when the guard is turned off."
+        }
+    }
+
+    # The guard's own answers are bypassed while Private DNS is strict, which its
+    # screen warns about.
+    if ($mode -ne "off") {
+        Write-Host "turning Private DNS off (was $mode)"
+        Invoke-Adb shell settings put global private_dns_mode off | Out-Null
+    }
+
+    Write-Notice "Starting the DNS guard in block mode."
+    if (-not (Start-DnsGuardBlocking -TimeoutSeconds 120)) {
+        throw ("The DNS guard did not come up within 120 seconds (no process, or no tun0). " +
+               "Run this script again; if the Portal asks whether to let the guard connect, tap Allow on it.")
+    }
+
+    Write-Host "always_on_vpn_app = $script:DnsGuardPackage"
+    Invoke-Adb shell settings put secure always_on_vpn_app $script:DnsGuardPackage | Out-Null
+    Set-SetupScreenStep -Phase 6 -Key "enable" -State "done"
+
+    Set-SetupScreenStep -Phase 6 -Key "check" -State "active"
+    Assert-OtaGuardBlocking "The OTA guard"
+    Set-SetupScreenStep -Phase 6 -Key "check" -State "done"
+    # Leave the guard's status screen so the Portal returns to its home screen; the service keeps running.
+    Invoke-AdbQuiet shell input keyevent KEYCODE_HOME | Out-Null
+    Settle-SetupScreenPhase 6
+    $script:OtaGuardBlocked = $true
+    Write-Ok "The OTA guard is on: Meta's OTA updates are blocked on the Portal."
+}
+
+
+# ---------------------------------------------------------------------------
+# Phase 6 - check Meta's OTA updates are still blocked
+# ---------------------------------------------------------------------------
+function Invoke-Phase6 {
+    Write-Phase "Phase 6 - block Meta's OTA updates (on-device DNS guard)"
+    Resolve-Serial
+    if (-not (Wait-PortalReady -TimeoutSeconds 120)) {
+        Write-AdbRecoveryHint
+        throw "The Portal is not ready (ADB not connected, or still booting)."
+    }
+    if ($script:OtaGuardDeclined) {
+        Write-Ok "You chose not to block Meta's OTA updates, so there is nothing to check here."
+        return
+    }
+
+    # The guard was set up before the phases ran, so this pass only checks it is still
+    # blocking after everything the earlier phases did.
+    Assert-OtaGuardBlocking "Phase 6"
+    # Leave the guard's status screen so the Portal returns to its home screen; the service keeps running.
+    Invoke-AdbQuiet shell input keyevent KEYCODE_HOME | Out-Null
+    $script:OtaGuardBlocked = $true
+    Write-Ok "Phase 6 verified: Meta's OTA updates are blocked on the Portal."
+}
+
+
+# ---------------------------------------------------------------------------
+# Phase 7 - allow Meta's OTA updates again (turn the guard off)
+# ---------------------------------------------------------------------------
+function Invoke-Phase7 {
+    Write-Phase "Phase 7 - allow Meta's OTA updates again (turn the guard off)"
+    Resolve-Serial
+    if (-not (Wait-PortalReady -TimeoutSeconds 120)) {
+        Write-AdbRecoveryHint
+        throw "The Portal is not ready (ADB not connected, or still booting)."
+    }
+
+    Write-Host ""
+    Write-Host "This stops the on-device DNS guard and puts back the settings Phase 6 saved."
+    $doAllow = Read-YesNo `
+        -Prompt "Do you want to allow Meta's OTA updates again by turning the DNS guard off?  Type [Y] to turn the guard off now or [N] to keep blocking the updates." `
+        -Invalid "Invalid key, please type [Y] to turn the DNS guard off now or [N] to keep blocking the updates."
+    if (-not $doAllow) {
+        if (Test-OtaGuardBlocking) {
+            Write-Ok "Skipping.  Meta's OTA updates stay blocked by the DNS guard."
+            $script:OtaGuardBlocked = $true
+        } else {
+            Write-Ok "Skipping.  Meta's OTA updates are not fully blocked by the DNS guard."
+            $script:OtaGuardBlocked = $false
+        }
+        Set-SetupScreenStep -Phase 7 -Key "allow" -State "skipped"
+        return
+    }
+
+    $alwaysOn = (Invoke-AdbQuiet shell settings get secure always_on_vpn_app).Output
+    # A Private DNS setting Phase 6 saved but never put back is still waiting, so the
+    # guard already being off does not make the whole phase skippable.
+    $saved = Read-PrivateDnsState
+    $snapshotPending = [bool]($saved -and -not $saved.restored)
+    # Whether the guard is off is not read from its effects: the update name not
+    # resolving has other causes (no Wi-Fi, the network's own filtering), and the
+    # guard's tunnel can be down while its app is still set to block. The app itself
+    # is the only thing that knows, and the run cannot read what it holds, so it is
+    # asked to stop whenever it is installed: that writes its own allow mode, which
+    # is also what keeps its boot receiver from putting the block back.
+    $guardInstalled = Test-PackageInstalled $script:DnsGuardPackage
+    if (-not $guardInstalled -and -not $snapshotPending -and $alwaysOn -ne $script:DnsGuardPackage) {
+        Write-Ok "The OTA guard is already off (the guard app is not installed, no always-on VPN for it, and nothing to put back); skipping."
+        $script:OtaGuardBlocked = $false
+        $script:OtaGuardOff = $true
+        return
+    }
+
+    if ($guardInstalled) {
+        # The guard's own stop path: stopping the service from here would leave the
+        # VPN running, so the app is asked to stop it.
+        Write-Notice "Stopping the DNS guard."
+        $null = Invoke-AdbQuiet shell "am start -n dev.portal.dnsguard/.MainActivity --es mode allow --ez stop true"
+        $deadline = (Get-Date).AddSeconds(60)
+        while ((Test-DnsGuardTunnel) -and (Get-Date) -lt $deadline) { Start-Sleep -Seconds 3 }
+        if (Test-DnsGuardTunnel) { throw "Phase 7 did not verify: the guard's tun0 is still up 60 seconds after the stop." }
+    }
+
+    # The always-on VPN setting is the guard's only while it names the guard. Another
+    # app's setting is left alone, and the value the guard took over is put back.
+    $vpnRestore = ""
+    if ($saved -and $saved.PSObject.Properties["always_on_vpn_app"]) {
+        $vpnRestore = "$($saved.always_on_vpn_app)"
+        if ($vpnRestore -eq "null" -or $vpnRestore -eq $script:DnsGuardPackage) { $vpnRestore = "" }
+    }
+    if ($alwaysOn -eq $script:DnsGuardPackage) {
+        if ($vpnRestore) {
+            Write-Host "always_on_vpn_app = $vpnRestore  (the setting the guard took over)"
+            Invoke-Adb shell settings put secure always_on_vpn_app $vpnRestore | Out-Null
+        } else {
+            Invoke-Adb shell settings delete secure always_on_vpn_app | Out-Null
+        }
+    } elseif ($alwaysOn -and $alwaysOn -ne "null") {
+        Write-Host "always_on_vpn_app = $alwaysOn names another app; leaving it alone."
+    }
+
+    # Private DNS is only changed when this run holds a snapshot of it. A setting no
+    # snapshot covers is left as the Portal has it: this run never saved it, so it is
+    # not this run's to change. The Portal prints 'null' for a setting it holds no
+    # value for, and the platform knows only off, opportunistic and hostname, so a
+    # value that was not there is put back by removing the setting instead of writing
+    # a mode of our own.
+    $wantMode = ""
+    if ($saved) {
+        if ($saved.mode -and $saved.mode -ne "null") {
+            $wantMode = $saved.mode
+            Write-Host "private_dns_mode = $wantMode"
+            Invoke-Adb shell settings put global private_dns_mode $wantMode | Out-Null
+        } else {
+            Write-Notice "Phase 6 found no Private DNS mode, so the setting is removed again."
+            Invoke-Adb shell settings delete global private_dns_mode | Out-Null
+        }
+        if ($saved.specifier -and $saved.specifier -ne "null") {
+            Write-Host "private_dns_specifier = $($saved.specifier)"
+            Invoke-Adb shell settings put global private_dns_specifier $saved.specifier | Out-Null
+        }
+    } else {
+        Write-Notice ("No saved Private DNS setting was found, so the Portal's Private DNS setting is left " +
+                      "alone. Choose one on the Portal under Settings -> Network -> Private DNS if you want it changed.")
+    }
+
+    $mode = (Invoke-AdbQuiet shell settings get global private_dns_mode).Output
+    $alwaysOn = (Invoke-AdbQuiet shell settings get secure always_on_vpn_app).Output
+    if (Test-DnsGuardTunnel) { throw "Phase 7 did not verify: the guard's tun0 is still up." }
+    if ($alwaysOn -eq $script:DnsGuardPackage) { throw "Phase 7 did not verify: always_on_vpn_app=$alwaysOn still names the guard." }
+    if ($saved) {
+        $wantText = if ($wantMode) { $wantMode } else { "null" }
+        if ($mode -ne $wantText) { throw "Phase 7 did not verify: private_dns_mode=$mode (expected $wantText)." }
+    }
+    # The update name is not part of the guard's own state, so a Portal that still
+    # cannot resolve it is reported rather than failed: the guard is off either way,
+    # and the Portal's own network is what is left to check.
+    $script:OtaNameUnresolved = Test-OtaNameBlocked
+    if ($saved) { Save-PrivateDnsState -Mode $saved.mode -Specifier $saved.specifier -AlwaysOnVpnApp $vpnRestore -CreatedAt $saved.created_at -Restored }
+    $modeText = if ($wantMode) { $mode } else { if ($saved) { "unset" } else { "untouched" } }
+    $vpnText = if ($alwaysOn -and $alwaysOn -ne "null") { $alwaysOn } else { "cleared" }
+    $nameText = if ($script:OtaNameUnresolved) { "unresolved" } else { "resolves" }
+    Write-Host "OTA_GUARD_OFF tun0=gone always_on_vpn_app=$vpnText private_dns_mode=$modeText graph.facebook.com=$nameText"
+    # Leave the guard's status screen so the Portal returns to its home screen.
+    Invoke-AdbQuiet shell input keyevent KEYCODE_HOME | Out-Null
+    $script:OtaGuardBlocked = $false
+    $script:OtaGuardOff = $true
+    if ($script:OtaNameUnresolved) {
+        Write-Notice ("The DNS guard is off, but the Portal still cannot resolve graph.facebook.com. That is not " +
+                      "the guard's doing: check the Portal's Wi-Fi, its Private DNS setting, or the network's own " +
+                      "filtering. Meta's OTA updates cannot reach the Portal until it can resolve that name.")
+    } else {
+        Write-Ok "Phase 7 verified: the DNS guard is off, so Meta's OTA updates can reach the Portal again."
+    }
 }
 
 
@@ -1391,13 +1168,50 @@ if (-not (Confirm-RiskWarning)) {
 # build outputs, so -Rebuild only reports requirements for those. deps names the
 # host tools a phase needs beyond adb.
 $PhaseCatalogue = @(
-    @{ n = 1; label = "Phase 1 - root exploit + TCP 5555 recovery channel";                     needsBuild = $true;  deps = @("python", "simpleperf");                    run = { Invoke-Phase1 } },
+    @{ n = 1; label = "Phase 1 - root exploit + TCP 5555 recovery channel";                     needsBuild = $true;  deps = @("python");                                  run = { Invoke-Phase1 } },
     @{ n = 2; label = "Phase 2 - install the real Google stack (no stub)";                      needsBuild = $false; deps = @();                                           run = { Invoke-Phase2 } },
-    @{ n = 3; label = "Phase 3 - grant the Google apps their signature|privileged permissions"; needsBuild = $true;  deps = @("python", "simpleperf");                    run = { Invoke-Phase3 } },
+    @{ n = 3; label = "Phase 3 - grant the Google apps their signature|privileged permissions"; needsBuild = $true;  deps = @("python");                                  run = { Invoke-Phase3 } },
     @{ n = 4; label = "Phase 4 - allow Play Store installs + verify Google Services";           needsBuild = $false; deps = @();                                           run = { Invoke-Phase4 } },
-    @{ n = 5; label = "Phase 5 - genuine Messenger (no rename/re-sign workaround)";             needsBuild = $true;  deps = @("python", "simpleperf", "java", "apksig"); run = { Invoke-Phase5 } }
+    @{ n = 5; label = "Phase 5 - genuine Messenger (no rename/re-sign workaround)";             needsBuild = $true;  deps = @("python", "java", "apksig");                 run = { Invoke-Phase5 } },
+    @{ n = 6; label = "Phase 6 - block Meta's OTA updates (on-device DNS guard)";               needsBuild = $false; deps = @();                                           run = { Invoke-Phase6 }; heading = "Blocking Meta's updates first" },
+    @{ n = 7; label = "Phase 7 - allow Meta's OTA updates again (turn the guard off)";          needsBuild = $false; deps = @();                                           run = { Invoke-Phase7 } }
 )
 $KnownPhases = @($PhaseCatalogue | ForEach-Object { $_.n })
+# The phases a plain run performs. Phase 7 is the opt-in way back out of the OTA
+# guard, so it is not part of the default set.
+$DefaultPhases = @(1, 2, 3, 4, 5, 6)
+
+# What the Portal's screen shows for each phase: the phase's own item, named here,
+# with its steps as the item's children when it names them. A named step carries the
+# key its phase ticks it by.
+$ScreenText = @{
+    1 = @{ Item = "Getting root access"; Steps = (New-ExploitChecklistSteps) }
+    2 = @{ Item = "Installing the Google stack"; Steps = @(
+        @{ Key = "framework"; Text = "Install the Google framework"; Detail = "The framework and its account manager go in first." }
+        @{ Key = "services";  Text = "Install Google Services";      Detail = "Google Services is the large one; this can take a few minutes." }
+        @{ Key = "store";     Text = "Install the Play Store";       Detail = "The store goes in as a bundle of parts." }
+    ) }
+    3 = @{ Item = "Fixing the app permissions"; Steps = @(
+        @{ Key = "grant"; Text = "Apply the permission fix";    Detail = "This uses the exploit and restarts the Portal." }
+        @{ Key = "check"; Text = "Check it survived a restart"; Detail = "The Portal must come back with the fix still in place." }
+    ) }
+    4 = @{ Item = "Opening up the Play Store"; Steps = @(
+        @{ Key = "allow"; Text = "Allow Play Store installs"; Detail = "This turns Meta's app verifier off." }
+        @{ Key = "check"; Text = "Check Google services";     Detail = "Both Google apps must still hold their permission." }
+    ) }
+    5 = @{ Item = "Installing Messenger"; Steps = @(
+        @{ Key = "fix";     Text = "Apply the Messenger fix"; Detail = "This uses the exploit, so the Portal may restart." }
+        @{ Key = "install"; Text = "Install Messenger";       Detail = "You are asked first; installing takes a moment." }
+    ) }
+    6 = @{ Item = "Setting up the DNS guard"; Steps = @(
+        @{ Key = "install"; Text = "Install the DNS guard"; Detail = "The guard is a small app on the Portal." }
+        @{ Key = "enable";  Text = "Turn the block on";     Detail = "If the Portal asks to allow a VPN connection, tap Allow." }
+        @{ Key = "check";   Text = "Check it is blocking";  Detail = "The Portal must stop resolving Meta's update name." }
+    ) }
+    7 = @{ Steps = @(
+        @{ Key = "allow"; Text = "Allowing Meta's updates again"; Detail = "This step is quick." }
+    ) }
+}
 
 $wanted = @{}
 foreach ($tok in ($Phases -split ',')) {
@@ -1416,36 +1230,88 @@ if ($unknown.Count -gt 0) {
 }
 
 $selected = @($PhaseCatalogue | Where-Object { $wanted.ContainsKey($_.n) } | ForEach-Object { $_.n })
-# Phases that never build (2 and 4) must not be blocked by a missing toolchain.
+# Phases that never build must not be blocked by a missing toolchain.
 $selectedBuilds = @($PhaseCatalogue | Where-Object { $wanted.ContainsKey($_.n) -and $_.needsBuild }).Count -gt 0
 $selectedDeps = @($PhaseCatalogue | Where-Object { $wanted.ContainsKey($_.n) } | ForEach-Object { $_.deps } | Select-Object -Unique)
+$script:SetupScreenSteps = New-SetupScreenSteps -Catalogue $PhaseCatalogue -Wanted $wanted -ScreenText $ScreenText
+# The guard is set up before any phase runs, so its group leads the checklist.
+if ($wanted.ContainsKey(6)) {
+    $script:SetupScreenSteps = @(
+        @($script:SetupScreenSteps | Where-Object { $_.Phase -eq 6 }) +
+        @($script:SetupScreenSteps | Where-Object { $_.Phase -ne 6 })
+    )
+}
 Write-Host "Meta Portal+ provisioning - phases: $($selected -join ',')" -ForegroundColor White
 
 $ran = @()
+$screenSettled = $false
 try {
     if ($Rebuild -and $selectedBuilds) { Assert-RebuildToolchain }
     Bootstrap-Deps -Needs $selectedDeps
+    Start-SetupScreen
+    Start-SetupScreenHeartbeat
+    # The OTA guard is asked about and set up here, before any phase runs, so the
+    # phases that use the exploit work with Meta's updates already blocked. Its
+    # checklist steps are ticked now, and phase 6 only checks them later.
+    if ($wanted.ContainsKey(6)) {
+        Invoke-OtaGuardSetup
+    }
     foreach ($ph in $PhaseCatalogue) {
         if ($wanted.ContainsKey($ph.n)) {
+            Start-SetupScreenPhase $ph.n
+            Update-SetupScreen
             $null = New-LogDir
             & $ph.run
             $ran += $ph.n
+            Complete-SetupScreenPhase
+            Update-SetupScreen
         } else {
             Write-Phase $ph.label
             Write-Host "[Skipped]" -ForegroundColor DarkGray
         }
     }
+    $screenSettled = $true
 }
 catch {
     Write-Bad $_.Exception.Message
     Write-RunError $_.Exception.Message
+    Show-SetupScreenFailure -ErrorText $_.Exception.Message
+    $screenSettled = $true
     Write-Host "PORTAL_PROVISION_FAILED" -ForegroundColor Red
     exit 1
 }
+finally {
+    Stop-SetupScreenHeartbeat
+    # A run stopped with Ctrl+C never reaches the failure handler above, so the
+    # Portal's screen is settled here instead of being left on the running step.
+    if (-not $screenSettled) {
+        Show-SetupScreenFailure -ErrorText "The run was stopped before it finished."
+    }
+}
 
+Complete-SetupScreen
 Write-Host "`nPORTAL_PROVISION_OK phases=$($ran -join ',')" -ForegroundColor Green
-if ($ran.Count -eq $KnownPhases.Count) {
+if (@($DefaultPhases | Where-Object { $ran -notcontains $_ }).Count -eq 0) {
     Write-DoneBox "Done!  Your Portal has been opened!"
+    if ($script:OtaGuardBlocked -eq $true) {
+        Write-Host "Meta's OTA updates are blocked. Run with -Phases 7 to allow them again." -ForegroundColor Green
+    } elseif ($ran -notcontains 7) {
+        Write-Host ("Meta's OTA updates are not fully blocked, so a firmware update can still undo this work. " +
+                    "Run OpenPortal again and answer [Y] at the OTA step to block them.") -ForegroundColor Green
+    }
+} elseif ($ran -contains 7 -and @($DefaultPhases | Where-Object { $ran -contains $_ }).Count -eq 0) {
+    if ($script:OtaGuardBlocked -eq $true) {
+        Write-Host "`nPhase 7 ran on its own, and you chose to keep blocking: Meta's OTA updates are still blocked." -ForegroundColor Green
+    } elseif ($script:OtaGuardOff) {
+        if ($script:OtaNameUnresolved) {
+            Write-Host ("`nPhase 7 ran on its own: the DNS guard is off, but the Portal still cannot resolve Meta's " +
+                        "update name, so the updates cannot reach it yet. Check the Portal's Wi-Fi and Private DNS.") -ForegroundColor Green
+        } else {
+            Write-Host "`nPhase 7 ran on its own: the DNS guard is off, so Meta's OTA updates can reach the Portal again." -ForegroundColor Green
+        }
+    } else {
+        Write-Host "`nPhase 7 ran on its own, and you chose to keep blocking, but Meta's OTA updates are not fully blocked." -ForegroundColor Green
+    }
 } else {
-    Write-Host "`nStopped after phase(s) $($ran -join ','). Re-run with -Phases 1,2,3,4,5 for the full setup." -ForegroundColor Green
+    Write-Host "`nStopped after phase(s) $($ran -join ','). Re-run with -Phases $($DefaultPhases -join ',') for the full setup." -ForegroundColor Green
 }

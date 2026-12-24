@@ -22,6 +22,10 @@ __pycache__/
 # Logs
 *.log
 
+# Firmware downloads (large, not redistributed with OpenPortal)
+ota-server/firmware/*
+!ota-server/firmware/README.txt
+
 # OS files
 Thumbs.db
 Desktop.ini

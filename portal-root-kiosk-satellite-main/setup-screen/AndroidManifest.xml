@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.portal.setupscreen"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="28" />
+
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <application
+        android:allowBackup="false"
+        android:hasCode="true"
+        android:label="Portal Setup Screen"
+        android:persistent="false">
+
+        <!-- The launcher and the revert script drive the setup screen with 'am start' from the
+             adb shell, which holds NETWORK_SETTINGS; no app the user installs does. -->
+        <activity
+            android:name=".SetupActivity"
+            android:exported="true"
+            android:permission="android.permission.NETWORK_SETTINGS"
+            android:launchMode="singleTop"
+            android:screenOrientation="user"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter android:priority="1000">
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
+
+        <!-- The launcher's beat, sent from the adb shell as
+             'am broadcast -a dev.portal.setupscreen.BEAT -n dev.portal.setupscreen/.BeatReceiver',
+             which says the computer is still running the setup. It is a broadcast and not an
+             'am start' because a start would bring this screen back in front every few seconds,
+             pulling the user off the Portal's settings screen while they join a network. -->
+        <receiver
+            android:name=".BeatReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="dev.portal.setupscreen.BEAT" />
+            </intent-filter>
+        </receiver>
+    </application>
+</manifest>
