@@ -1249,6 +1249,7 @@ try {
     if ($Rebuild -and $selectedBuilds) { Assert-RebuildToolchain }
     Bootstrap-Deps -Needs $selectedDeps
     Start-SetupScreen
+    Start-SetupScreenHeartbeat
     # The OTA guard is asked about and set up here, before any phase runs, so the
     # phases that use the exploit work with Meta's updates already blocked. Its
     # checklist steps are ticked now, and phase 6 only checks them later.
@@ -1280,6 +1281,7 @@ catch {
     exit 1
 }
 finally {
+    Stop-SetupScreenHeartbeat
     # A run stopped with Ctrl+C never reaches the failure handler above, so the
     # Portal's screen is settled here instead of being left on the running step.
     if (-not $screenSettled) {

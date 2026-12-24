@@ -174,6 +174,25 @@ banner, the step that was running is marked in red, and the app stays on the Por
 later successful run removes it. If its APK is missing, the run carries on and says so; the
 checklist is never allowed to fail the setup.
 
+While a run is in progress the screen also expects to hear from the PC at least every
+fifteen seconds, whether that is a state update or the small beat the PC sends every five
+seconds as a broadcast. The beat normally changes nothing on the screen and never pulls it
+to the front, because a start every five seconds would pull the user off the Portal's
+settings screen while they join a network. A screen that hears nothing for fifteen seconds
+once it has been up a little while treats the run as gone: it shows a banner saying the run
+stopped and then closes itself, so a PC that is switched off or loses its connection cannot
+leave the Portal showing a running step when nothing is running any more. A failure is
+different, because there the PC says what went wrong, and that banner stays on the screen
+until a later run replaces it. A screen that gave up this way remembers it, so restarting
+the Portal does not bring it back; the next beat clears that memory and brings the screen
+back in front, without turning the display on, and that is the one time the beat pulls the
+screen forward. The launcher and the revert script send the beat while a run is in progress
+and stop it when the run finishes rather than when the screen goes away: a run that works
+stops it a few seconds before the screen is removed, and a run that fails or is stopped
+before it finishes stops it and leaves the screen up with the failure banner. An app left
+behind from an earlier run is refreshed by the next run's install and removed by the next
+run that finishes successfully.
+
 The firmware revert script in `ota-server` shows the same screen for its own phases, headed with
 what that run is doing, a revert, an update, or putting the same build back on, rather than
 setup. Its last phase's item is "Downloading and installing the firmware", with the download,

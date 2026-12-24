@@ -2,7 +2,8 @@ include ../android-env.mk
 
 BUILD := build
 SRC := src/dev/portal/setupscreen/SetupActivity.java \
-	src/dev/portal/setupscreen/BootReceiver.java
+	src/dev/portal/setupscreen/BootReceiver.java \
+	src/dev/portal/setupscreen/BeatReceiver.java
 CLASSES := $(BUILD)/classes
 CLASSES_JAR := $(BUILD)/setup-screen-classes.jar
 DEX := $(BUILD)/classes.dex

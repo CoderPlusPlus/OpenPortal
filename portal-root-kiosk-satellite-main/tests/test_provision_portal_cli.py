@@ -5363,6 +5363,90 @@ Write-Output ('SINGLE: ' + $single.Detail)
             str(path),
         )
 
+    def test_both_scripts_beat_the_screen_and_stop_the_beat_in_the_finally(
+        self,
+    ) -> None:
+        for path in (
+            ROOT.parent / "OpenPortal.ps1",
+            ROOT.parent / "ota-server/Revert-PortalFirmware.ps1",
+        ):
+            if not path.is_file():
+                self.skipTest(f"{path} is not part of this checkout")
+            text = path.read_text(encoding="utf-8")
+            live = re.search(r"^[ \t]*Start-SetupScreen[ \t]*$", text, re.M)
+            if not live:
+                self.fail(f"{path} never puts the setup screen up")
+            self.assertIn(
+                "Start-SetupScreenHeartbeat", text[live.end() :], str(path)
+            )
+            settled = re.search(r"^finally \{(.*?)^\}", text, re.S | re.M)
+            if not settled:
+                self.fail(f"{path} has no finally block")
+            self.assertIn(
+                "Stop-SetupScreenHeartbeat", settled.group(1), str(path)
+            )
+
+    def test_the_helper_exposes_an_in_process_beat_and_a_stop(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        text = tools.read_text(encoding="utf-8")
+        start = re.search(
+            r"function Start-SetupScreenHeartbeat \{(.*?)^\}",
+            text,
+            re.S | re.M,
+        )
+        stop = re.search(
+            r"function Stop-SetupScreenHeartbeat \{(.*?)^\}",
+            text,
+            re.S | re.M,
+        )
+        if not start or not stop:
+            self.fail("the helper has no heartbeat functions")
+        beat = start.group(1)
+        self.assertIn("[powershell]::Create()", beat)
+        self.assertIn(".BeginInvoke()", beat)
+        self.assertNotIn("Start-Job", beat)
+        self.assertIn("$script:SetupScreenHeartbeat", beat)
+        self.assertIn("$script:SetupScreenLive", beat)
+        self.assertIn("Get-AdbPath", beat)
+        self.assertIn("Get-DeviceArgs", beat)
+        self.assertIn("$script:SetupScreenPackage", beat)
+        self.assertIn("am broadcast", beat)
+        self.assertIn("-a $Package.BEAT", beat)
+        self.assertIn("-n $Package/.BeatReceiver", beat)
+        # The beat is a broadcast, so it never brings the screen to the front.
+        self.assertNotIn("am start", beat)
+        self.assertIn("Start-Sleep -Seconds 5", beat)
+        self.assertIn("| Out-Null", beat)
+        # The first beat goes at once, before the first sleep.
+        self.assertLess(
+            beat.index("am broadcast"), beat.index("Start-Sleep -Seconds 5")
+        )
+        self.assertIn("$script:SetupScreenHeartbeat", stop.group(1))
+        self.assertIn(".Stop()", stop.group(1))
+        self.assertIn(".Dispose()", stop.group(1))
+
+    def test_the_finished_screen_takes_the_beat_down_before_it_goes_away(
+        self,
+    ) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Complete-SetupScreen \{(.*?)^\}",
+            tools.read_text(encoding="utf-8"),
+            re.S | re.M,
+        )
+        if not body:
+            self.fail("the helper has no screen completion function")
+        complete = body.group(1)
+        self.assertIn("Stop-SetupScreenHeartbeat", complete)
+        self.assertLess(
+            complete.index("Stop-SetupScreenHeartbeat"),
+            complete.index("uninstall"),
+        )
+
     @staticmethod
     def step_table_keys(text: str) -> dict[int, set[str]]:
         defined: dict[int, set[str]] = {}

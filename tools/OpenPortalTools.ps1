@@ -644,6 +644,10 @@ $script:SetupScreenLive = $false
 $script:SetupScreenSteps = @()
 $script:SetupScreenTitle = "Setting up your Portal"
 
+# The runspace that beats on the setup screen while a run is in progress, or $null
+# when no beat is running.
+$script:SetupScreenHeartbeat = $null
+
 # The phase the run is on now, so a phase that owns several steps (the root work)
 # can be finished in one go.
 $script:SetupScreenPhase = 0
@@ -1013,6 +1017,44 @@ function Start-SetupScreen {
     }
 }
 
+# Keeps the checklist alive while a run is in progress: a beat now, then one every five
+# seconds, sent from inside this process so a killed launcher leaves nothing behind.
+# Does nothing when the screen is not showing the checklist; trouble is reported and
+# the run goes on.
+function Start-SetupScreenHeartbeat {
+    if (-not $script:SetupScreenLive) { return }
+    if ($script:SetupScreenHeartbeat) { return }
+    try {
+        $adb = Get-AdbPath
+        if (-not $adb) { return }
+        $beater = [powershell]::Create()
+        $script:SetupScreenHeartbeat = $beater
+        $null = $beater.AddScript({
+            param($AdbPath, $DeviceArgs, $Package)
+            while ($true) {
+                try {
+                    & $AdbPath @DeviceArgs shell "am broadcast -a $Package.BEAT -n $Package/.BeatReceiver" 2>&1 | Out-Null
+                } catch { }
+                Start-Sleep -Seconds 5
+            }
+        }).AddArgument($adb).AddArgument(@(Get-DeviceArgs)).AddArgument($script:SetupScreenPackage)
+        $null = $beater.BeginInvoke()
+    } catch {
+        Stop-SetupScreenHeartbeat
+        Write-Bad "Could not start the beat that keeps the Portal's setup screen alive: $($_.Exception.Message)"
+        Write-Bad "The run continues; the screen may close itself while the run is quiet."
+    }
+}
+
+# Stops the beat. Safe to call when none is running, or more than once.
+function Stop-SetupScreenHeartbeat {
+    $beater = $script:SetupScreenHeartbeat
+    if (-not $beater) { return }
+    $script:SetupScreenHeartbeat = $null
+    try { $beater.Stop() } catch { }
+    try { $beater.Dispose() } catch { }
+}
+
 # The Portal's checklist when a run fails: the reason goes on the screen, and the app
 # marks the step it was showing as the one that failed. The state carries no item list, so
 # the app keeps the ticks it already has. The app stays installed, so the reason is still
@@ -1032,6 +1074,7 @@ function Show-SetupScreenFailure {
 # Shows the finished checklist for a moment, then removes the app so the Portal
 # goes back to its normal screen. Removing it never fails the run.
 function Complete-SetupScreen {
+    Stop-SetupScreenHeartbeat
     if ($script:SetupScreenLive) {
         Update-SetupScreen -Finished
         Start-Sleep -Seconds 3

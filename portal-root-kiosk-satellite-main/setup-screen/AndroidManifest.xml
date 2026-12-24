@@ -31,5 +31,18 @@
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
+
+        <!-- The launcher's beat, sent from the adb shell as
+             'am broadcast -a dev.portal.setupscreen.BEAT -n dev.portal.setupscreen/.BeatReceiver',
+             which says the computer is still running the setup. It is a broadcast and not an
+             'am start' because a start would bring this screen back in front every few seconds,
+             pulling the user off the Portal's settings screen while they join a network. -->
+        <receiver
+            android:name=".BeatReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="dev.portal.setupscreen.BEAT" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>

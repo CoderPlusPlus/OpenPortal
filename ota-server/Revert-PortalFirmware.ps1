@@ -890,6 +890,7 @@ try {
     $foundStep = @($script:SetupScreenSteps | Where-Object { $_.Phase -eq 1 })[0]
     $foundStep.State = "done"
     Start-SetupScreen
+    Start-SetupScreenHeartbeat
 
     Start-OtaPhase 2
     $wlan = Get-PortalWlanAddress
@@ -1123,6 +1124,9 @@ finally {
     } elseif (-not $script:ScreenSettled) {
         Show-SetupScreenFailure -ErrorText "The run was stopped before it finished."
     }
+    # The beat goes last on purpose: the cleanup above can wait a minute for the DNS
+    # guard's tunnel, and the screen gives up after fifteen seconds without a word.
+    Stop-SetupScreenHeartbeat
 }
 
 if ($script:Reverted) {

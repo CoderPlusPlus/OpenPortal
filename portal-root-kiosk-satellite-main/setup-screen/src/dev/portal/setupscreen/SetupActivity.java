@@ -16,6 +16,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.Settings;
 import android.util.Log;
 import android.util.TypedValue;
@@ -52,15 +53,25 @@ public final class SetupActivity extends Activity {
     private static final String EXTRA_COUNTDOWN_REASON = "countdownreason";
     private static final String EXTRA_DIALOG = "dialog";
     private static final String EXTRA_DIALOG_TOKEN = "dialogtoken";
+    static final String EXTRA_NO_WAKE = "nowake";
     private static final String PREFS_NAME = "setup-state";
     private static final String PREF_STATE = "state";
     private static final String PREF_RECEIVED = "received";
+    private static final String PREF_PC_GONE = "pcgone";
     static final long STATE_MAX_AGE_MS = 24L * 60 * 60 * 1000;
     private static final String DEFAULT_TITLE = "Setting up your Portal";
     private static final long SLOW_RESTART_MS = 6000L;
     private static final String SLOW_RESTART_MESSAGE =
             "The reboot is taking longer than expected. Please hold the power button to shut down"
                     + " normally and then turn the Portal back on.";
+    // The watchdog gives up when the computer has said nothing for 15 seconds, and only once the
+    // screen has been up for 30 seconds, which covers the wait for the computer after a restart.
+    private static final long WATCHDOG_SILENCE_MS = 15000L;
+    private static final long WATCHDOG_GRACE_MS = 30000L;
+    private static final long WATCHDOG_CLOSE_MS = 8000L;
+    // The watchdog looks twice a second, so it gives up within a second of the silence running out.
+    private static final long WATCHDOG_TICK_MS = 500L;
+    private static final String PC_GONE_MESSAGE = "The run was stopped before it finished.";
 
     private static final int STATE_DONE = 0;
     private static final int STATE_ACTIVE = 1;
@@ -155,6 +166,14 @@ public final class SetupActivity extends Activity {
     private String dialogToken = "";
     // Whether the screen already holds a state; a countdown tick then leaves the checklist alone.
     private boolean contentShown;
+    // Whether the screen is showing the give-up, which a message from the computer takes back.
+    private boolean giveUpShown;
+    // Uptime marks: when this screen came up, and when the computer last said anything.
+    private long screenUpAt;
+    private long lastMessageAt;
+    // When the computer last beat, written by BeatReceiver and read here; both are on this
+    // process's main thread, so the mark needs no locking.
+    private static long beatAt;
     private final Handler slowRestartHandler = new Handler(Looper.getMainLooper());
     private final Runnable slowRestart = new Runnable() {
         @Override
@@ -163,25 +182,59 @@ public final class SetupActivity extends Activity {
             renderCountdown();
         }
     };
+    private final Handler watchdogHandler = new Handler(Looper.getMainLooper());
+    private final Runnable watchdogCheck = new Runnable() {
+        @Override
+        public void run() {
+            watchdogHandler.postDelayed(this, WATCHDOG_TICK_MS);
+            if (pcHasGoneQuiet()) {
+                giveUp();
+            }
+        }
+    };
+    private final Runnable watchdogClose = new Runnable() {
+        @Override
+        public void run() {
+            finish();
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedState) {
         super.onCreate(savedState);
+        Intent intent = getIntent();
+        if (isPcGone(this) && restoresStoredState(intent)) {
+            finish();
+            return;
+        }
+        screenUpAt = SystemClock.uptimeMillis();
+        noteMessage();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        setTurnScreenOn(true);
+        if (!intent.hasExtra(EXTRA_NO_WAKE)) {
+            setTurnScreenOn(true);
+        }
         setShowWhenLocked(true);
         setContentView(createContentView());
-        applyState(getIntent());
+        applyState(intent);
         render();
         enterImmersiveMode();
+        watchdogHandler.postDelayed(watchdogCheck, WATCHDOG_TICK_MS);
     }
 
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        setTurnScreenOn(true);
-        if (applyState(intent)) {
+        noteMessage();
+        boolean tookBackGiveUp = takeBackGiveUp();
+        if (!intent.hasExtra(EXTRA_NO_WAKE)) {
+            setTurnScreenOn(true);
+        }
+        boolean changed = applyState(intent);
+        if (isFinishing()) {
+            return;
+        }
+        if (changed || tookBackGiveUp) {
             render();
         } else {
             renderCountdown();
@@ -192,6 +245,8 @@ public final class SetupActivity extends Activity {
     protected void onDestroy() {
         dismissNeedsInternetDialog();
         slowRestartHandler.removeCallbacks(slowRestart);
+        watchdogHandler.removeCallbacks(watchdogCheck);
+        watchdogHandler.removeCallbacks(watchdogClose);
         super.onDestroy();
     }
 
@@ -433,6 +488,88 @@ public final class SetupActivity extends Activity {
         if (!editor.commit()) {
             Log.w(TAG, "could not save the setup state");
         }
+    }
+
+    // A launch that carries a received time is the screen putting back the state it kept, not the
+    // computer saying something.
+    private static boolean restoresStoredState(Intent intent) {
+        return intent.hasExtra(EXTRA_RECEIVED);
+    }
+
+    // A beat says the computer is alive, which is what the watchdog measures.
+    static void noteBeat() {
+        beatAt = SystemClock.uptimeMillis();
+    }
+
+    // Every message from the computer restarts the silence the watchdog measures, and clears the
+    // flag a give-up left behind.
+    private void noteMessage() {
+        lastMessageAt = SystemClock.uptimeMillis();
+        clearPcGone(this);
+    }
+
+    // The computer is talking again, so the give-up goes away whole: the close it left coming is
+    // called off, its banner goes, and the run counts on. Returns whether one was showing.
+    private boolean takeBackGiveUp() {
+        watchdogHandler.removeCallbacks(watchdogClose);
+        if (!giveUpShown) {
+            return false;
+        }
+        giveUpShown = false;
+        error = "";
+        return true;
+    }
+
+    static boolean isPcGone(Context context) {
+        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(PREF_PC_GONE, false);
+    }
+
+    static void setPcGone(Context context) {
+        SharedPreferences.Editor editor =
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit();
+        editor.putBoolean(PREF_PC_GONE, true);
+        if (!editor.commit()) {
+            Log.w(TAG, "could not save the PC gone flag");
+        }
+    }
+
+    // The flag is written only when it is set, so the beats that arrive every few seconds cost
+    // nothing.
+    static void clearPcGone(Context context) {
+        SharedPreferences values =
+                context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        if (!values.getBoolean(PREF_PC_GONE, false)) {
+            return;
+        }
+        if (!values.edit().remove(PREF_PC_GONE).commit()) {
+            Log.w(TAG, "could not clear the PC gone flag");
+        }
+    }
+
+    // True when the computer has gone quiet while a run is still on screen and past its grace.
+    private boolean pcHasGoneQuiet() {
+        if (!contentShown || finished || !isBlank(error)) {
+            return false;
+        }
+        long now = SystemClock.uptimeMillis();
+        long lastHeard = Math.max(lastMessageAt, beatAt);
+        return now - lastHeard >= WATCHDOG_SILENCE_MS && now - screenUpAt >= WATCHDOG_GRACE_MS;
+    }
+
+    // The computer has gone quiet mid-run: say so in the banner, close the needs-internet dialog,
+    // remember it, and close the screen a few seconds later.
+    private void giveUp() {
+        countdown = "";
+        countdownReason = "";
+        clearSlowRestart();
+        error = PC_GONE_MESSAGE;
+        giveUpShown = true;
+        dismissNeedsInternetDialog();
+        setPcGone(this);
+        Log.i(TAG, "the computer has gone quiet, so the run is given up");
+        render();
+        watchdogHandler.postDelayed(watchdogClose, WATCHDOG_CLOSE_MS);
     }
 
     private static List<Group> parseGroups(JSONObject root) {
