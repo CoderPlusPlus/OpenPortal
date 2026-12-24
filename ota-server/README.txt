@@ -63,8 +63,8 @@ The script prints its log folder's path, then shows the risk warning below, whic
 before anything happens. Then it works through these steps, printing what it is doing as it goes:
 
 1. It finds the Portal and reads its current build number.
-2. It starts a small update server on your PC and checks that the PC and the Portal are on the same
-   network.
+2. It checks that the PC and the Portal are on the same network and starts a small update server on
+   your PC.
 3. It makes sure the Portal keeps a way back in over Wi-Fi, and points the Portal's update lookups at
    your PC.
 4. It prepares the Portal to accept the older firmware. This part uses the exploit, so the Portal may
@@ -79,8 +79,13 @@ before anything happens. Then it works through these steps, printing what it is 
 
 At the end of every run, whether it worked or not, the script stops the little update server on your
 PC and puts the Portal's own settings back: the update lookups point at Meta again, and the Private
-DNS, always-on VPN and app verification settings are the ones it found. The run turns Meta's app
-verification off while it installs its own app, and the end of the run puts back the state it found.
+DNS, always-on VPN and app verification settings are the ones it found. The run reads the app
+verification state before it changes anything, turns it off while it installs its own apps, and the
+end of the run puts the state it found back. If an earlier run was stopped before it put the
+Portal's settings back, this run puts back the settings that run saved. An older version of the
+script did not record the app verification state with them, so where the saved settings have none,
+the run puts back the state it found and says the setting from before the earlier run cannot be put
+back.
 On a Portal that OpenPortal set up, app verification is off on purpose and the run leaves it that
 way, so the Play Store can keep installing apps. If you want Meta's updates blocked, run OpenPortal
 again when you are done.

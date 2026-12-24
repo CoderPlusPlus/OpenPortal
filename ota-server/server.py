@@ -8,7 +8,9 @@ A connection to graph.facebook.com is passed through to the real host when the
 client offers h2. Without it the connection is taken over here so the OTA paths
 can be answered, and every other request is forwarded to the real host; only a
 client that refuses the self-signed certificate this server presents never gets
-that far.
+that far. A name that resolves to this PC is refused instead, because the
+outbound connection would come straight back here: a passthrough connection is
+closed with no reply, and a proxied request is answered 502 Bad Gateway.
 """
 
 from __future__ import annotations
@@ -253,9 +255,16 @@ def parse_client_hello(data):
 
 
 def address_is_local(address):
-    """True when this machine owns the address, which a bind attempt answers directly."""
+    """True when this machine owns the address, which a bind attempt answers directly.
+
+    An address this host cannot open a socket for is not treated as local: a
+    connection to it could not be opened either.
+    """
     family = socket.AF_INET6 if ":" in address else socket.AF_INET
-    probe = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        probe = socket.socket(family, socket.SOCK_STREAM)
+    except OSError:
+        return False
     try:
         probe.bind((address, 0))
         return True
@@ -270,11 +279,12 @@ def self_address_for(host, port=443):
 
     The passthrough and the proxy open their outbound connections by name, so a
     name that resolves back to this machine would connect the server to itself
-    and relay the same handshake on without end.
+    and relay the same handshake on without end. A name the resolver cannot use,
+    such as one that will not encode, has no address here.
     """
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
+    except (OSError, ValueError):
         return None
     for info in infos:
         address = info[4][0]
@@ -386,6 +396,32 @@ def serve_json(tls, method):
     log("SERVED ota json (%d bytes)" % len(RESPONSE))
 
 
+def parse_byte_range(spec, size):
+    """The (start, end) one byte-range-spec asks for, or None when it is invalid.
+
+    A byte-range-spec needs its dash, so "5" is invalid rather than the
+    open-ended "5-". The caller ignores an invalid spec and serves the whole
+    file; a spec that is valid but starts past the end of the file is answered
+    416 by the caller.
+    """
+    first, dash, last = spec.partition("-")
+    if not dash:
+        return None
+    if first:
+        if not first.isdecimal() or (last and not last.isdecimal()):
+            return None
+        start = int(first)
+        if not last:
+            return start, size - 1
+        end = int(last)
+        if end < start:
+            return None
+        return start, end
+    if last.isdecimal():
+        return max(0, size - int(last)), size - 1
+    return None
+
+
 def serve_zip(tls, method, headers):
     size = os.path.getsize(FIRMWARE)
     start, end = 0, size - 1
@@ -395,33 +431,28 @@ def serve_zip(tls, method, headers):
     if rng and rng.startswith("bytes="):
         specs = [spec.strip() for spec in rng[6:].split(",") if spec.strip()]
         if len(specs) > 1:
-            # Several ranges at once: this server answers one range, so it sends the
-            # whole file rather than only the first range's bytes, which would not be
-            # a response to the ranges that were asked for.
+            # Several ranges at once: the whole file is sent, so the client gets all of
+            # them. A server may answer a Range request with the full representation;
+            # one range alone would leave the client to ask again for the rest.
             log("old-ota.zip: %d ranges asked for, sending the whole file" % len(specs))
         else:
             spec = specs[0] if specs else ""
-            try:
-                first, _, last = spec.partition("-")
-                if first:
-                    start = int(first)
-                    if last:
-                        end = int(last)
-                elif last:
-                    start = max(0, size - int(last))
-                else:
-                    raise ValueError(spec)
-            except ValueError:
-                start = size
-            if start >= size or start > end:
-                tls.sendall(("HTTP/1.1 416 Range Not Satisfiable\r\n"
-                             "Content-Range: bytes */%d\r\n"
-                             "Content-Length: 0\r\nConnection: close\r\n\r\n" % size).encode())
-                log("REJECTED old-ota.zip range %s" % rng)
-                return
-            end = min(end, size - 1)
-            status = "206 Partial Content"
-            extra = "Content-Range: bytes %d-%d/%d\r\n" % (start, end, size)
+            parsed = parse_byte_range(spec, size)
+            if parsed is None:
+                # An invalid spec is ignored rather than refused, as HTTP requires:
+                # the whole file is sent.
+                log("old-ota.zip: invalid range %s ignored, sending the whole file" % rng)
+            else:
+                start, end = parsed
+                if start >= size:
+                    tls.sendall(("HTTP/1.1 416 Range Not Satisfiable\r\n"
+                                 "Content-Range: bytes */%d\r\n"
+                                 "Content-Length: 0\r\nConnection: close\r\n\r\n" % size).encode())
+                    log("REJECTED old-ota.zip range %s" % rng)
+                    return
+                end = min(end, size - 1)
+                status = "206 Partial Content"
+                extra = "Content-Range: bytes %d-%d/%d\r\n" % (start, end, size)
     length = end - start + 1
     tls.sendall((
         "HTTP/1.1 %s\r\n%sContent-Type: application/octet-stream\r\n"
@@ -462,13 +493,13 @@ def send_bad_gateway(tls):
 
 
 def proxy(tls, host, method, path, headers, body):
-    loop = self_address_for(host)
-    if loop:
-        log("proxy refused %s %s %s: it resolves to this PC (%s), so the request would come straight back"
-            % (method, path, host, loop))
-        send_bad_gateway(tls)
-        return
     try:
+        loop = self_address_for(host)
+        if loop:
+            log("proxy refused %s %s %s: it resolves to this PC (%s), so the request would come straight back"
+                % (method, path, host, loop))
+            send_bad_gateway(tls)
+            return
         conn = http.client.HTTPSConnection(host, 443, timeout=30,
                                            context=ssl._create_unverified_context())
         fwd = {k: v for k, v in headers.items()

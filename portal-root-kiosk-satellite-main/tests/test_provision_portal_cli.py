@@ -300,6 +300,40 @@ class PersistentWirelessAdbCliTest(unittest.TestCase):
             )
             self.assertTrue(provisioner.later_bootstrap_action_requested())
 
+    def test_the_wireless_adb_install_follows_an_explicit_request(self) -> None:
+        cases = (
+            ({"persistent_wireless_adb": True}, True),
+            ({"audio": True}, True),
+            ({"persistent_wireless_adb": True, "ota_prep": True}, True),
+            ({"persistent_wireless_adb": True, "permission_grants": True}, True),
+            ({"ota_prep": True}, False),
+            ({"permission_grants": True}, False),
+            (
+                {"persistent_wireless_adb": True, "adb_framework_only": True},
+                False,
+            ),
+        )
+        for options, expected in cases:
+            with self.subTest(options=options):
+                with tempfile.TemporaryDirectory() as temporary:
+                    provisioner = PortalProvisioner(
+                        "192.0.2.1:5555",
+                        1,
+                        pathlib.Path(temporary),
+                        **options,
+                    )
+                    self.assertEqual(
+                        provisioner.persistent_wireless_adb_install_requested(
+                            ""
+                        ),
+                        expected,
+                    )
+                    self.assertFalse(
+                        provisioner.persistent_wireless_adb_install_requested(
+                            "5555"
+                        )
+                    )
+
     def test_a_fresh_phase_1_run_does_its_own_bootstrap_in_one_cycle(self) -> None:
         boot_before = "11111111-1111-1111-1111-111111111111"
         boot_after = "22222222-2222-2222-2222-222222222222"
@@ -539,6 +573,9 @@ class PersistentWirelessAdbCliTest(unittest.TestCase):
                     "connect_after_reboot",
                     return_value=boot_after,
                 ),
+                mock.patch.object(
+                    provisioner, "verify_across_two_reboots"
+                ) as verify,
                 mock.patch("provision_portal.PortalProvisioner") as nested,
                 mock.patch.dict(os.environ),
                 mock.patch("provision_portal.time.sleep"),
@@ -556,6 +593,7 @@ class PersistentWirelessAdbCliTest(unittest.TestCase):
                 nested.call_args_list[0].kwargs.get("wireless_adb_only")
             )
             self.assertTrue(provisioner.adb_framework_boot_configured)
+            verify.assert_called_once_with(first_boot=boot_after)
 
     def test_a_ghostlock_phase_1_run_sets_all_bootstrap_environment_in_one_pass(
         self,
@@ -713,6 +751,587 @@ class PersistentWirelessAdbCliTest(unittest.TestCase):
             self.assertIn("GHOSTLOCK_ENABLE_WIRELESS_ADB=1", exploit)
             self.assertIn("GHOSTLOCK_UID1000_WIRELESS_ADB=1", exploit)
             self.assertIn("GHOSTLOCK_UID1000_ADB_FRAMEWORK=1", exploit)
+            remotes = [call.args[1] for call in push.call_args_list]
+            self.assertIn(WIRELESS_ADB_INSTALLED_REMOTE, remotes)
+            self.assertIn(ADB_FRAMEWORK_BOOT_INSTALLED_REMOTE, remotes)
+
+    def test_a_ghostlock_grant_run_completes_on_the_direct_edit_marker(
+        self,
+    ) -> None:
+        boot_before = "55555555-5555-5555-5555-555555555555"
+        boot_after = "66666666-6666-6666-6666-666666666666"
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+                skip_build=True,
+            )
+            target = next(
+                target
+                for target in TARGETS
+                if target.key == "portal-go-terry-5051355900018050"
+            )
+            output = io.StringIO()
+            states: list[str] = []
+
+            class FakeProcess:
+                def __init__(
+                    self, arguments, stdout=None, stderr=None, bufsize=0
+                ):
+                    self.stdout = tempfile.TemporaryFile()
+                    self.stdout.write(
+                        b"UID1000 permission grants action ok=1\n"
+                    )
+                    self.stdout.flush()
+                    self.stdout.seek(0)
+
+                def poll(self):
+                    return 0
+
+                def terminate(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def kill(self):
+                    pass
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments[:3] == [
+                    "shell",
+                    "cat",
+                    "/proc/sys/kernel/random/boot_id",
+                ]:
+                    return subprocess.CompletedProcess(
+                        arguments, 0, boot_before + "\n"
+                    )
+                if arguments[1:2] == ["pidof"]:
+                    return subprocess.CompletedProcess(arguments, 0, "1234\n")
+                if arguments[1:2] == ["stat"]:
+                    return subprocess.CompletedProcess(arguments, 0, "1000\n")
+                if arguments[1:2] == ["test"]:
+                    return subprocess.CompletedProcess(arguments, 1, "")
+                return subprocess.CompletedProcess(arguments, 0, "")
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(provisioner, "connect"))
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "verify_target", return_value=target
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "adb_run", side_effect=adb_run
+                    )
+                )
+                stack.enter_context(mock.patch.object(provisioner, "stage"))
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "kaslr_base", return_value=0x1000
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "memstart", return_value=0x2000
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "prepare_exploit_sentinel"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "uninstall_exploit_sentinel"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner,
+                        "write_state",
+                        side_effect=lambda status, *rest: states.append(status),
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(provisioner, "reboot_device")
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner,
+                        "connect_after_reboot",
+                        return_value=boot_after,
+                    )
+                )
+                stack.enter_context(
+                    mock.patch(
+                        "provision_portal.subprocess.Popen", FakeProcess
+                    )
+                )
+                nested = stack.enter_context(
+                    mock.patch("provision_portal.PortalProvisioner")
+                )
+                stack.enter_context(mock.patch.dict(os.environ))
+                stack.enter_context(
+                    mock.patch("provision_portal.time.sleep")
+                )
+                stack.enter_context(mock.patch.object(sys, "stdout", output))
+                os.environ.pop("PORTAL_SKIP_CLEAN_BOOT", None)
+                provisioner.target = target
+                provisioner.provision()
+
+            nested.assert_not_called()
+            text = output.getvalue()
+            self.assertIn(
+                "NATIVE_ACTIONS_OK actions=permission_grants_action", text
+            )
+            self.assertIn("PERMISSION_GRANTS_INSTALLED", text)
+            self.assertEqual(states, ["pending", "complete"])
+
+    def test_a_ghostlock_grant_dump_run_keeps_the_system_server_credential(
+        self,
+    ) -> None:
+        boot_before = "99999999-9999-9999-9999-999999999999"
+        boot_after = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+                permission_grants_dump=True,
+                skip_build=True,
+            )
+            target = next(
+                target
+                for target in TARGETS
+                if target.key == "portal-go-terry-5051355900018050"
+            )
+            output = io.StringIO()
+            exploit_commands: list[list[str]] = []
+
+            class FakeProcess:
+                def __init__(
+                    self, arguments, stdout=None, stderr=None, bufsize=0
+                ):
+                    exploit_commands.append(list(arguments))
+                    self.stdout = tempfile.TemporaryFile()
+                    self.stdout.write(
+                        b"UID1000 permission grants action ok=1\n"
+                    )
+                    self.stdout.flush()
+                    self.stdout.seek(0)
+
+                def poll(self):
+                    return 0
+
+                def terminate(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def kill(self):
+                    pass
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments[:3] == [
+                    "shell",
+                    "cat",
+                    "/proc/sys/kernel/random/boot_id",
+                ]:
+                    return subprocess.CompletedProcess(
+                        arguments, 0, boot_before + "\n"
+                    )
+                if arguments[1:2] == ["pidof"]:
+                    return subprocess.CompletedProcess(arguments, 0, "1234\n")
+                if arguments[1:2] == ["stat"]:
+                    return subprocess.CompletedProcess(arguments, 0, "1000\n")
+                if arguments[1:2] == ["test"]:
+                    return subprocess.CompletedProcess(arguments, 1, "")
+                return subprocess.CompletedProcess(arguments, 0, "")
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(provisioner, "connect"))
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "verify_target", return_value=target
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "adb_run", side_effect=adb_run
+                    )
+                )
+                stack.enter_context(mock.patch.object(provisioner, "stage"))
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "kaslr_base", return_value=0x1000
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "memstart", return_value=0x2000
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "prepare_exploit_sentinel"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "uninstall_exploit_sentinel"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(provisioner, "write_state")
+                )
+                stack.enter_context(
+                    mock.patch.object(provisioner, "reboot_device")
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner,
+                        "connect_after_reboot",
+                        return_value=boot_after,
+                    )
+                )
+                stack.enter_context(
+                    mock.patch(
+                        "provision_portal.subprocess.Popen", FakeProcess
+                    )
+                )
+                nested = stack.enter_context(
+                    mock.patch("provision_portal.PortalProvisioner")
+                )
+                stack.enter_context(mock.patch.dict(os.environ))
+                stack.enter_context(
+                    mock.patch("provision_portal.time.sleep")
+                )
+                stack.enter_context(mock.patch.object(sys, "stdout", output))
+                os.environ.pop("PORTAL_SKIP_CLEAN_BOOT", None)
+                provisioner.target = target
+                provisioner.provision()
+
+            nested.assert_not_called()
+            self.assertEqual(len(exploit_commands), 1)
+            exploit = exploit_commands[0][-1]
+            self.assertIn("GHOSTLOCK_PERMISSION_GRANTS_DUMP=1", exploit)
+            self.assertIn("GHOSTLOCK_ACTION_CREDENTIAL_PID=1234", exploit)
+            self.assertIn("GHOSTLOCK_ACTION_EXPECT_UID=1000", exploit)
+            self.assertIn("PERMISSION_GRANTS_DUMPED", output.getvalue())
+
+    def test_a_ghostlock_grant_run_with_both_flags_asks_for_both_actions(
+        self,
+    ) -> None:
+        boot_before = "99999999-9999-9999-9999-999999999999"
+        boot_after = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+                permission_grants_dump=True,
+                permission_grants_restore=True,
+                skip_build=True,
+            )
+            target = next(
+                target
+                for target in TARGETS
+                if target.key == "portal-go-terry-5051355900018050"
+            )
+            output = io.StringIO()
+            exploit_commands: list[list[str]] = []
+
+            class FakeProcess:
+                def __init__(
+                    self, arguments, stdout=None, stderr=None, bufsize=0
+                ):
+                    exploit_commands.append(list(arguments))
+                    self.stdout = tempfile.TemporaryFile()
+                    self.stdout.write(
+                        b"UID1000 permission grants action ok=1\n"
+                    )
+                    self.stdout.flush()
+                    self.stdout.seek(0)
+
+                def poll(self):
+                    return 0
+
+                def terminate(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def kill(self):
+                    pass
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments[:3] == [
+                    "shell",
+                    "cat",
+                    "/proc/sys/kernel/random/boot_id",
+                ]:
+                    return subprocess.CompletedProcess(
+                        arguments, 0, boot_before + "\n"
+                    )
+                if arguments[1:2] == ["pidof"]:
+                    return subprocess.CompletedProcess(arguments, 0, "1234\n")
+                if arguments[1:2] == ["stat"]:
+                    return subprocess.CompletedProcess(arguments, 0, "1000\n")
+                if arguments[1:2] == ["test"]:
+                    return subprocess.CompletedProcess(arguments, 1, "")
+                return subprocess.CompletedProcess(arguments, 0, "")
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(provisioner, "connect"))
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "verify_target", return_value=target
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "adb_run", side_effect=adb_run
+                    )
+                )
+                stack.enter_context(mock.patch.object(provisioner, "stage"))
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "kaslr_base", return_value=0x1000
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "memstart", return_value=0x2000
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "prepare_exploit_sentinel"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "uninstall_exploit_sentinel"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(provisioner, "write_state")
+                )
+                stack.enter_context(
+                    mock.patch.object(provisioner, "reboot_device")
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner,
+                        "connect_after_reboot",
+                        return_value=boot_after,
+                    )
+                )
+                stack.enter_context(
+                    mock.patch(
+                        "provision_portal.subprocess.Popen", FakeProcess
+                    )
+                )
+                nested = stack.enter_context(
+                    mock.patch("provision_portal.PortalProvisioner")
+                )
+                stack.enter_context(mock.patch.dict(os.environ))
+                stack.enter_context(
+                    mock.patch("provision_portal.time.sleep")
+                )
+                stack.enter_context(mock.patch.object(sys, "stdout", output))
+                os.environ.pop("PORTAL_SKIP_CLEAN_BOOT", None)
+                provisioner.target = target
+                provisioner.provision()
+
+            nested.assert_not_called()
+            self.assertEqual(len(exploit_commands), 1)
+            exploit = exploit_commands[0][-1]
+            self.assertIn("GHOSTLOCK_PERMISSION_GRANTS_DUMP=1", exploit)
+            self.assertIn("GHOSTLOCK_PERMISSION_GRANTS_RESTORE=1", exploit)
+            self.assertIn("PERMISSION_GRANTS_RESTORED", output.getvalue())
+
+    def test_a_ghostlock_grant_run_installs_and_verifies_the_framework_boot(
+        self,
+    ) -> None:
+        boot_before = "77777777-7777-7777-7777-777777777777"
+        boot_after = "88888888-8888-8888-8888-888888888888"
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                persistent_wireless_adb=True,
+                permission_grants=True,
+                skip_build=True,
+            )
+            target = next(
+                target
+                for target in TARGETS
+                if target.key == "portal-10-omni-3051355900018050"
+            )
+            boot_ids = [boot_before, boot_after]
+            output = io.StringIO()
+            exploit_commands: list[list[str]] = []
+            states: list[str] = []
+
+            class FakeProcess:
+                def __init__(
+                    self, arguments, stdout=None, stderr=None, bufsize=0
+                ):
+                    exploit_commands.append(list(arguments))
+                    self.stdout = tempfile.TemporaryFile()
+                    for marker in (
+                        "wireless ADB persistence install ok=1",
+                        "UID1000 ADB framework boot config ok=1",
+                        "UID1000 camera LED helper install ok=1",
+                        "Battery ART boot hook ok=1",
+                        "UID1000 permission grants action ok=1",
+                    ):
+                        self.stdout.write((marker + "\n").encode())
+                    self.stdout.flush()
+                    self.stdout.seek(0)
+
+                def poll(self):
+                    return 0
+
+                def terminate(self):
+                    pass
+
+                def wait(self, timeout=None):
+                    return 0
+
+                def kill(self):
+                    pass
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments[:3] == [
+                    "shell",
+                    "cat",
+                    "/proc/sys/kernel/random/boot_id",
+                ]:
+                    return subprocess.CompletedProcess(
+                        arguments, 0, boot_ids.pop(0) + "\n"
+                    )
+                if arguments[1:2] == ["test"]:
+                    return subprocess.CompletedProcess(arguments, 1, "")
+                return subprocess.CompletedProcess(arguments, 0, "")
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(provisioner, "connect"))
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "verify_target", return_value=target
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "adb_run", side_effect=adb_run
+                    )
+                )
+                stack.enter_context(mock.patch.object(provisioner, "stage"))
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "kaslr_base", return_value=0x1000
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "memstart", return_value=0x2000
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "validate_uid1000_payload"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "prepare_camera_light_install"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "prepare_exploit_sentinel"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "uninstall_exploit_sentinel"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "disable_adb_authorization_timeout"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner, "verify_requested_state"
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner,
+                        "write_state",
+                        side_effect=lambda status, *rest: states.append(status),
+                    )
+                )
+                stack.enter_context(
+                    mock.patch.object(provisioner, "reboot_device")
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        provisioner,
+                        "connect_after_reboot",
+                        return_value=boot_after,
+                    )
+                )
+                push = stack.enter_context(
+                    mock.patch.object(provisioner, "push_text_atomic")
+                )
+                stack.enter_context(
+                    mock.patch(
+                        "provision_portal.subprocess.Popen", FakeProcess
+                    )
+                )
+                nested = stack.enter_context(
+                    mock.patch("provision_portal.PortalProvisioner")
+                )
+                stack.enter_context(mock.patch.dict(os.environ))
+                stack.enter_context(
+                    mock.patch("provision_portal.time.sleep")
+                )
+                stack.enter_context(mock.patch.object(sys, "stdout", output))
+                os.environ.pop("PORTAL_SKIP_CLEAN_BOOT", None)
+                provisioner.target = target
+                provisioner.provision()
+
+            nested.assert_not_called()
+            self.assertEqual(len(exploit_commands), 1)
+            exploit = exploit_commands[0][-1]
+            self.assertIn("GHOSTLOCK_PERMISSION_GRANTS=1", exploit)
+            self.assertIn("GHOSTLOCK_ENABLE_WIRELESS_ADB=1", exploit)
+            self.assertIn("GHOSTLOCK_UID1000_WIRELESS_ADB=1", exploit)
+            self.assertIn("GHOSTLOCK_UID1000_ADB_FRAMEWORK=1", exploit)
+            text = output.getvalue()
+            self.assertIn(
+                "NATIVE_ACTIONS_OK actions=adb_framework_config,"
+                "adb_framework_helper,adb_framework_hook,"
+                "permission_grants_action,wireless_adb",
+                text,
+            )
+            self.assertIn("PERMISSION_GRANTS_INSTALLED", text)
+            self.assertIn("ADB_FRAMEWORK_BOOT_OK", text)
+            self.assertEqual(states, ["pending", "complete"])
             remotes = [call.args[1] for call in push.call_args_list]
             self.assertIn(WIRELESS_ADB_INSTALLED_REMOTE, remotes)
             self.assertIn(ADB_FRAMEWORK_BOOT_INSTALLED_REMOTE, remotes)
@@ -1971,6 +2590,56 @@ class CorepatternRouteCliTest(unittest.TestCase):
             self.assertEqual(ghostlock.corepattern_unsupported_actions(), [])
             ghostlock.ensure_route_actions_supported()
 
+    def test_the_grant_packages_help_names_both_route_defaults(self) -> None:
+        output = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["provision_portal.py", "--help"]),
+            mock.patch.dict(os.environ, {"COLUMNS": "400"}),
+            contextlib.redirect_stdout(output),
+            self.assertRaises(SystemExit),
+        ):
+            parse_args()
+        help_text = output.getvalue()
+        self.assertIn(
+            "default: com.portal.permtester on the GhostLock route; "
+            "com.google.android.gms,com.google.android.gsf,com.android.vending "
+            "on the corepattern route",
+            help_text,
+        )
+        self.assertNotIn("package (default: com.portal.permtester)", help_text)
+
+    def test_the_grants_help_names_the_direct_edit_and_the_helper(self) -> None:
+        output = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["provision_portal.py", "--help"]),
+            mock.patch.dict(os.environ, {"COLUMNS": "400"}),
+            contextlib.redirect_stdout(output),
+            self.assertRaises(SystemExit),
+        ):
+            parse_args()
+        help_text = output.getvalue()
+        self.assertIn(
+            "the GhostLock route edits the file directly, and the corepattern "
+            "route runs the portal-packages helper",
+            help_text,
+        )
+        self.assertNotIn("installs the UID-1000 helper and boot hook", help_text)
+        self.assertNotIn("permission-grant-rules", help_text)
+
+    def test_the_removed_grant_rules_option_is_refused(self) -> None:
+        with mock.patch.object(
+            sys,
+            "argv",
+            [
+                "provision_portal.py",
+                "--permission-grants",
+                "--permission-grant-rules",
+                "com.portal.permtester android.permission.MANAGE_USERS",
+            ],
+        ):
+            with self.assertRaises(SystemExit):
+                parse_args()
+
     def test_persistent_wireless_adb_is_supported_on_the_corepattern_route(
         self,
     ) -> None:
@@ -2047,6 +2716,75 @@ class CorepatternRouteCliTest(unittest.TestCase):
                 self.assertTrue(provisioner.recover_actions())
             self.assertTrue(provisioner.permission_grants)
             self.assertEqual(adb_run.call_count, 1)
+
+    def test_the_state_manifest_records_the_grant_mode(self) -> None:
+        for name in ("permission_grants_dump", "permission_grants_restore"):
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as temporary:
+                    directory = pathlib.Path(temporary)
+                    provisioner = PortalProvisioner(
+                        "192.0.2.1:5555",
+                        1,
+                        directory,
+                        permission_grants=True,
+                        **{name: True},
+                    )
+                    with mock.patch.object(
+                        provisioner,
+                        "adb_run",
+                        return_value=subprocess.CompletedProcess([], 0, ""),
+                    ):
+                        provisioner.write_state("pending")
+                    state = json.loads(
+                        (
+                            directory / "portal-provision-state-v1.json"
+                        ).read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(
+                        state["actions"],
+                        {"permission_grants": True, name: True},
+                    )
+
+    def test_recover_restores_the_grant_mode_from_the_manifest(self) -> None:
+        for name in ("permission_grants_dump", "permission_grants_restore"):
+            with self.subTest(name=name):
+                with tempfile.TemporaryDirectory() as temporary:
+                    provisioner = PortalProvisioner(
+                        "192.0.2.1:5555",
+                        1,
+                        pathlib.Path(temporary),
+                        recover=True,
+                    )
+                    provisioner.target = self.aloha_target()
+                    with (
+                        mock.patch.object(
+                            provisioner,
+                            "read_state",
+                            return_value={
+                                "schema": 1,
+                                "status": "pending",
+                                "actions": {
+                                    "permission_grants": True,
+                                    name: True,
+                                },
+                            },
+                        ),
+                        mock.patch.object(
+                            provisioner,
+                            "adb_run",
+                            return_value=subprocess.CompletedProcess([], 0, ""),
+                        ),
+                    ):
+                        self.assertTrue(provisioner.recover_actions())
+                    self.assertTrue(provisioner.permission_grants)
+                    self.assertEqual(
+                        provisioner.permission_grants_dump,
+                        name == "permission_grants_dump",
+                    )
+                    self.assertEqual(
+                        provisioner.permission_grants_restore,
+                        name == "permission_grants_restore",
+                    )
 
     def test_ota_prep_flag_parses_and_requests_the_action(self) -> None:
         with mock.patch.object(
@@ -2253,6 +2991,31 @@ class CorepatternRouteCliTest(unittest.TestCase):
                 str(ue_flip): False,
             },
         )
+
+    def test_dry_run_reports_the_restarts_each_run_makes(self) -> None:
+        cases = (
+            ({"permission_grants": True}, 2),
+            ({"permission_grants": True, "ota_prep": True}, 1),
+            ({"permission_grants": True, "kiosk_permissions": True}, 3),
+            ({"persistent_wireless_adb": True}, 3),
+            ({"install_kiosk_satellite": True}, 0),
+            ({"kiosk_home": True}, 2),
+        )
+        for options, expected in cases:
+            with self.subTest(options=options):
+                with tempfile.TemporaryDirectory() as temporary:
+                    provisioner = PortalProvisioner(
+                        "192.0.2.1:5555", 1, pathlib.Path(temporary), **options
+                    )
+                    provisioner.target = self.aloha_target()
+                    output = io.StringIO()
+                    with mock.patch.object(sys, "stdout", output):
+                        provisioner.dry_run_report({})
+
+                report = json.loads(
+                    output.getvalue().strip().removeprefix("DRY_RUN ")
+                )
+                self.assertEqual(report["minimum_reboots"], expected)
 
     def test_build_requires_the_corepattern_artifacts_without_make(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -2730,19 +3493,13 @@ class CorepatternRouteCliTest(unittest.TestCase):
                 "COREPATTERN_GRANT_OPTIONS_UNUSED",
                 self.corepattern_exploit_output(provisioner),
             )
-            provisioner.permission_grant_rules = (
-                "com.portal.permtester android.permission.MANAGE_USERS"
-            )
-            rules_output = self.corepattern_exploit_output(provisioner)
-            self.assertIn("COREPATTERN_GRANT_OPTIONS_UNUSED", rules_output)
-            self.assertIn(
-                "note=portal-packages applies its own grant set",
-                rules_output,
-            )
-            provisioner.permission_grant_rules = None
             provisioner.permission_grant_remove_host_pastsigs = True
             remove_output = self.corepattern_exploit_output(provisioner)
             self.assertIn("COREPATTERN_GRANT_OPTIONS_UNUSED", remove_output)
+            self.assertIn(
+                "note=portal-packages applies its own grant set",
+                remove_output,
+            )
 
     def corepattern_exploit_output(
         self, provisioner: PortalProvisioner
@@ -2839,6 +3596,79 @@ class CorepatternRouteCliTest(unittest.TestCase):
                 (True, "ok"),
             )
 
+    def test_corepattern_restore_outcome_requires_the_restore_line(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+                permission_grants_restore=True,
+            )
+            provisioner.target = self.aloha_target()
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "PORTAL_HELPER_END rc=0\n", None
+                ),
+                (False, "the helper did not report the packages.xml restore"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "portal-packages: failed reason=backup\n"
+                    "PORTAL_HELPER_END rc=0\n",
+                    None,
+                ),
+                (False, "the helper did not report the packages.xml restore"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "portal-packages: restore ok=1 bytes=4096\n"
+                    "PORTAL_HELPER_END rc=0\n",
+                    None,
+                ),
+                (True, "ok"),
+            )
+
+    def test_a_restore_with_ota_prep_still_checks_the_restore_line(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+                permission_grants_restore=True,
+                ota_prep=True,
+            )
+            provisioner.target = self.aloha_target()
+            ota_ok = (
+                "OTA_FLIP ok mode=apply pid=1 site=0x0 was=0x2a0003f8 "
+                "now=0x320003f8 changed=1 vaddr=0x19f78\n"
+            )
+            ue_ok = (
+                "UE_FLIP ok mode=apply pid=2 site=0x0 was=0x54000cca "
+                "now=0x14000066 changed=1 vaddr=0x3a90c\n"
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "portal-packages: failed reason=backup\n"
+                    + ota_ok
+                    + ue_ok
+                    + "PORTAL_HELPER_END rc=0\n",
+                    None,
+                ),
+                (False, "the helper did not report the packages.xml restore"),
+            )
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    "portal-packages: restore ok=1 bytes=4096\n"
+                    + ota_ok
+                    + ue_ok
+                    + "PORTAL_HELPER_END rc=0\n",
+                    None,
+                ),
+                (True, "ok"),
+            )
+
     def test_corepattern_helper_outcome_judges_the_wireless_adb_lines(
         self,
     ) -> None:
@@ -2877,20 +3707,17 @@ class CorepatternRouteCliTest(unittest.TestCase):
                 ),
                 (True, "ok"),
             )
-            output = io.StringIO()
-            with mock.patch.object(sys, "stdout", output):
-                self.assertEqual(
-                    provisioner.corepattern_helper_outcome(
-                        property_line
-                        + "portal-adb-boot: hook ok=0 reason=size\n"
-                        + "PORTAL_HELPER_END rc=0\n",
-                        None,
-                    ),
-                    (True, "ok"),
-                )
-            self.assertIn(
-                "WIRELESS_ADB_BOOT_HOOK_SKIPPED reason=size",
-                output.getvalue(),
+            self.assertEqual(
+                provisioner.corepattern_helper_outcome(
+                    property_line
+                    + "portal-adb-boot: hook ok=0 reason=size\n"
+                    + "PORTAL_HELPER_END rc=0\n",
+                    None,
+                ),
+                (
+                    False,
+                    "the helper refused the ADB boot hook: reason=size",
+                ),
             )
             self.assertEqual(
                 provisioner.corepattern_helper_outcome(
@@ -2977,7 +3804,7 @@ class CorepatternRouteCliTest(unittest.TestCase):
                 (False, "the helper did not report the update_engine flip"),
             )
 
-    def test_corepattern_arm_failure_ignores_retries_and_helper_wait(
+    def test_corepattern_arm_failure_ignores_retries_and_reports_a_give_up(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -3016,7 +3843,9 @@ class CorepatternRouteCliTest(unittest.TestCase):
                     "change after 120 s, so the helper did not run\n",
                     True,
                 ),
-                "",
+                "the exploit stopped: [-] stage 5: "
+                "/data/local/tmp/portal-helper.log did not change after 120 s, "
+                "so the helper did not run",
             )
             self.assertIn(
                 "stopping",
@@ -3545,6 +4374,8 @@ class CorepatternRouteCliTest(unittest.TestCase):
             output = io.StringIO()
             seen: list[list[str]] = []
             remote = "/data/local/tmp/portal-exploit-probe"
+            directory = "/data/local/tmp/portal-exploit-probe-dir"
+            process = "portal-exploit-probe-process"
             seconds = 77
 
             def adb_run(arguments, timeout=None, check=False):
@@ -3556,6 +4387,12 @@ class CorepatternRouteCliTest(unittest.TestCase):
             with (
                 mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
                 mock.patch("provision_portal.COREPATTERN_EXPLOIT_REMOTE", remote),
+                mock.patch(
+                    "provision_portal.COREPATTERN_EXPLOIT_DIRECTORY", directory
+                ),
+                mock.patch(
+                    "provision_portal.COREPATTERN_EXPLOIT_PROCESS", process
+                ),
                 mock.patch("provision_portal.COREPATTERN_EXPLOIT_SECONDS", seconds),
                 mock.patch.object(sys, "stdout", output),
             ):
@@ -3566,9 +4403,11 @@ class CorepatternRouteCliTest(unittest.TestCase):
             for arguments in seen
             if arguments[1].startswith("cd ")
         )
+        self.assertIn(f"cd {directory} &&", command)
         self.assertIn(remote, command)
         self.assertIn(f"--seconds {seconds}", command)
         self.assertNotIn("./portal-exploit", command)
+        self.assertIn(["shell", "pidof", process], seen)
         self.assertIn(
             f"COREPATTERN_EXPLOIT_STARTED seconds={seconds}",
             output.getvalue(),
@@ -3742,6 +4581,103 @@ class CorepatternRouteCliTest(unittest.TestCase):
             output.getvalue(),
         )
 
+    def test_ota_prep_with_persistent_wireless_adb_installs_the_property(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                directory,
+                persistent_wireless_adb=True,
+                ota_prep=True,
+            )
+            target = self.aloha_target()
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            output = io.StringIO()
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 1, boot_id + "\n"
+                    ),
+                ),
+                mock.patch.object(provisioner, "stage"),
+                mock.patch("provision_portal.build"),
+                mock.patch.object(
+                    provisioner,
+                    "adb_framework_boot_preflight",
+                    side_effect=[False, True],
+                ),
+                mock.patch.object(
+                    provisioner, "disable_adb_authorization_timeout"
+                ),
+                mock.patch.object(provisioner, "prepare_corepattern_files"),
+                mock.patch.object(
+                    provisioner, "install_corepattern_runner"
+                ) as runner,
+                mock.patch.object(provisioner, "start_corepattern_exploit"),
+                mock.patch.object(
+                    provisioner,
+                    "wait_corepattern_helper",
+                    return_value=(True, "ok"),
+                ),
+                mock.patch.object(provisioner, "write_state"),
+                mock.patch.object(provisioner, "reboot") as reboot,
+                mock.patch.object(
+                    provisioner, "connect_after_reboot"
+                ) as connect_after_reboot,
+                mock.patch.object(
+                    provisioner, "verify_across_two_reboots"
+                ) as verify,
+                mock.patch("provision_portal.PortalProvisioner") as nested,
+                mock.patch.dict(
+                    os.environ, {"PORTAL_SKIP_CLEAN_BOOT": "1"}
+                ),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.target = target
+                provisioner.provision()
+
+        action_names, action_lines = runner.call_args.args
+        self.assertEqual(
+            action_names, ["persistent_wireless_adb", "ota_prep"]
+        )
+        self.assertIn(
+            "runcon u:r:init:s0 /system/bin/setprop "
+            "persist.adb.tcp.port 5555",
+            action_lines,
+        )
+        self.assertIn(
+            "/data/local/tmp/portal-adb-boot property", action_lines
+        )
+        self.assertIn("/data/local/tmp/ota-flip", action_lines)
+        self.assertEqual(
+            [
+                call.kwargs.get("wireless_adb_only")
+                for call in nested.call_args_list
+            ],
+            [None],
+        )
+        self.assertEqual(
+            [
+                call.kwargs.get("adb_framework_only")
+                for call in nested.call_args_list
+            ],
+            [True],
+        )
+        reboot.assert_not_called()
+        connect_after_reboot.assert_not_called()
+        verify.assert_not_called()
+        self.assertIn("OTA_PREP_INSTALLED", output.getvalue())
+
     def test_permission_grants_dump_and_restore_report_their_own_marker(
         self,
     ) -> None:
@@ -3809,6 +4745,476 @@ class CorepatternRouteCliTest(unittest.TestCase):
                 self.assertIn(marker.format(boot_id=boot_id), text)
                 self.assertNotIn("PERMISSION_GRANTS_INSTALLED", text)
 
+    def test_a_corepattern_grant_run_with_both_flags_reports_both_actions(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+                permission_grants_dump=True,
+                permission_grants_restore=True,
+            )
+            target = self.aloha_target()
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            output = io.StringIO()
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 1, boot_id + "\n"
+                    ),
+                ),
+                mock.patch.object(provisioner, "stage"),
+                mock.patch("provision_portal.build"),
+                mock.patch.object(
+                    provisioner, "corepattern_exploit", return_value=True
+                ),
+                mock.patch.object(provisioner, "write_state"),
+                mock.patch.object(provisioner, "reboot"),
+                mock.patch.object(
+                    provisioner,
+                    "connect_after_reboot",
+                    return_value=boot_id,
+                ),
+                mock.patch.object(
+                    provisioner, "verify_across_two_reboots"
+                ),
+                mock.patch.dict(
+                    os.environ, {"PORTAL_SKIP_CLEAN_BOOT": "1"}
+                ),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.target = target
+                provisioner.provision()
+
+            text = output.getvalue()
+            self.assertIn(
+                "PERMISSION_GRANTS_DUMPED "
+                f"boot_id={boot_id} next=ready "
+                "path=/data/local/tmp/portal-packages.dump",
+                text,
+            )
+            self.assertIn(
+                "PERMISSION_GRANTS_RESTORED "
+                f"boot_id={boot_id} next=ready "
+                "note=packages.xml put back",
+                text,
+            )
+            self.assertNotIn("PERMISSION_GRANTS_INSTALLED", text)
+
+    def test_ghostlock_permission_grants_report_the_direct_edit(self) -> None:
+        cases = (
+            (
+                {"permission_grants_dump": True},
+                "PERMISSION_GRANTS_DUMPED boot_id={boot_id} next=ready "
+                "note=packages.xml copied",
+            ),
+            (
+                {"permission_grants_restore": True},
+                "PERMISSION_GRANTS_RESTORED boot_id={boot_id} next=ready "
+                "note=packages.xml put back",
+            ),
+            (
+                {},
+                "PERMISSION_GRANTS_INSTALLED boot_id={boot_id} next=ready "
+                "note=packages.xml replaced",
+            ),
+        )
+        for extra, marker in cases:
+            with self.subTest(marker=marker.split(" ")[0]):
+                with tempfile.TemporaryDirectory() as temporary:
+                    provisioner = PortalProvisioner(
+                        "192.0.2.1:5555",
+                        1,
+                        pathlib.Path(temporary),
+                        permission_grants=True,
+                        skip_build=True,
+                        **extra,
+                    )
+                    target = next(
+                        target
+                        for target in TARGETS
+                        if target.key == "portal-10-omni-3051355900018050"
+                    )
+                    boot_id = "11111111-1111-1111-1111-111111111111"
+                    output = io.StringIO()
+                    with (
+                        mock.patch.object(provisioner, "connect"),
+                        mock.patch.object(
+                            provisioner, "verify_target", return_value=target
+                        ),
+                        mock.patch.object(
+                            provisioner,
+                            "adb_run",
+                            return_value=subprocess.CompletedProcess(
+                                [], 1, boot_id + "\n"
+                            ),
+                        ),
+                        mock.patch.object(provisioner, "stage"),
+                        mock.patch.object(
+                            provisioner, "prepare_exploit_sentinel"
+                        ),
+                        mock.patch.object(
+                            provisioner, "uninstall_exploit_sentinel"
+                        ),
+                        mock.patch.object(
+                            provisioner, "kaslr_base", return_value=0x1000
+                        ),
+                        mock.patch.object(
+                            provisioner, "memstart", return_value=0x2000
+                        ),
+                        mock.patch.object(
+                            provisioner, "exploit", return_value=True
+                        ) as exploit,
+                        mock.patch.object(provisioner, "write_state"),
+                        mock.patch.object(provisioner, "reboot"),
+                        mock.patch.object(
+                            provisioner,
+                            "connect_after_reboot",
+                            return_value=boot_id,
+                        ),
+                        mock.patch.object(
+                            provisioner, "verify_across_two_reboots"
+                        ) as verify,
+                        mock.patch.dict(
+                            os.environ, {"PORTAL_SKIP_CLEAN_BOOT": "1"}
+                        ),
+                        mock.patch("provision_portal.time.sleep"),
+                        mock.patch.object(sys, "stdout", output),
+                    ):
+                        provisioner.target = target
+                        provisioner.provision()
+
+                exploit.assert_called_once()
+                verify.assert_not_called()
+                text = output.getvalue()
+                self.assertIn(marker.format(boot_id=boot_id), text)
+                self.assertNotIn("dry-run-boot", text)
+                self.assertNotIn("packages.xml untouched", text)
+
+    def test_a_ghostlock_grant_run_with_both_flags_reports_the_restore(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+                permission_grants_dump=True,
+                permission_grants_restore=True,
+                skip_build=True,
+            )
+            target = next(
+                target
+                for target in TARGETS
+                if target.key == "portal-10-omni-3051355900018050"
+            )
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            output = io.StringIO()
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 1, boot_id + "\n"
+                    ),
+                ),
+                mock.patch.object(provisioner, "stage"),
+                mock.patch.object(
+                    provisioner, "prepare_exploit_sentinel"
+                ),
+                mock.patch.object(
+                    provisioner, "uninstall_exploit_sentinel"
+                ),
+                mock.patch.object(
+                    provisioner, "kaslr_base", return_value=0x1000
+                ),
+                mock.patch.object(
+                    provisioner, "memstart", return_value=0x2000
+                ),
+                mock.patch.object(
+                    provisioner, "exploit", return_value=True
+                ) as exploit,
+                mock.patch.object(provisioner, "write_state"),
+                mock.patch.object(provisioner, "reboot"),
+                mock.patch.object(
+                    provisioner,
+                    "connect_after_reboot",
+                    return_value=boot_id,
+                ),
+                mock.patch.object(
+                    provisioner, "verify_across_two_reboots"
+                ) as verify,
+                mock.patch.dict(
+                    os.environ, {"PORTAL_SKIP_CLEAN_BOOT": "1"}
+                ),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.target = target
+                provisioner.provision()
+
+            exploit.assert_called_once()
+            verify.assert_not_called()
+            text = output.getvalue()
+            self.assertIn(
+                "PERMISSION_GRANTS_RESTORED "
+                f"boot_id={boot_id} next=ready "
+                "note=packages.xml put back",
+                text,
+            )
+            self.assertNotIn("PERMISSION_GRANTS_DUMPED", text)
+            self.assertNotIn("PERMISSION_GRANTS_INSTALLED", text)
+
+    def test_ota_prep_with_permission_grants_runner_carries_both(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+                ota_prep=True,
+            )
+            provisioner.target = self.aloha_target()
+            names, lines = provisioner.corepattern_runner_actions()
+            self.assertEqual(names, ["permission_grants", "ota_prep"])
+            apply_line = "/data/local/tmp/portal-packages apply"
+            ota_flip_line = "/data/local/tmp/ota-flip"
+            self.assertIn(apply_line, lines)
+            self.assertIn(ota_flip_line, lines)
+            self.assertIn("/data/local/tmp/ue-flip", lines)
+            self.assertLess(lines.index(apply_line), lines.index(ota_flip_line))
+            self.assertEqual(
+                sum(
+                    line.startswith(
+                        "/system/bin/runcon u:r:shell:s0 "
+                        "/system/bin/am broadcast"
+                    )
+                    for line in lines
+                ),
+                2,
+            )
+
+    def test_permission_grants_with_persistent_wireless_adb_carries_the_property(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                persistent_wireless_adb=True,
+                permission_grants=True,
+            )
+            provisioner.target = self.aloha_target()
+            provisioner.persist_wireless_adb = True
+            names, lines = provisioner.corepattern_runner_actions()
+            self.assertEqual(
+                names, ["persistent_wireless_adb", "permission_grants"]
+            )
+            self.assertIn(
+                "runcon u:r:init:s0 /system/bin/setprop "
+                "persist.adb.tcp.port 5555",
+                lines,
+            )
+            self.assertIn(
+                "/data/local/tmp/portal-adb-boot property", lines
+            )
+            self.assertIn("/data/local/tmp/portal-packages apply", lines)
+
+    def test_ota_prep_with_permission_grants_reports_both_actions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+                ota_prep=True,
+            )
+            target = self.aloha_target()
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            states: list[str] = []
+            output = io.StringIO()
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 1, boot_id + "\n"
+                    ),
+                ),
+                mock.patch.object(provisioner, "stage"),
+                mock.patch("provision_portal.build"),
+                mock.patch.object(
+                    provisioner, "corepattern_exploit", return_value=True
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "write_state",
+                    side_effect=lambda status, *rest: states.append(status),
+                ),
+                mock.patch.object(provisioner, "reboot") as reboot,
+                mock.patch.object(
+                    provisioner, "connect_after_reboot"
+                ) as connect_after_reboot,
+                mock.patch.object(
+                    provisioner, "verify_across_two_reboots"
+                ) as verify,
+                mock.patch.dict(
+                    os.environ, {"PORTAL_SKIP_CLEAN_BOOT": "1"}
+                ),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.target = target
+                provisioner.provision()
+
+        text = output.getvalue()
+        self.assertIn("PERMISSION_GRANTS_INSTALLED", text)
+        self.assertIn(
+            f"OTA_PREP_INSTALLED boot_id={boot_id} flips=2 trigger=2 "
+            "next=ready",
+            text,
+        )
+        self.assertEqual(states, ["pending", "complete"])
+        reboot.assert_not_called()
+        connect_after_reboot.assert_not_called()
+        verify.assert_not_called()
+
+    def test_permission_grants_with_another_action_still_verifies(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+                kiosk_permissions=True,
+            )
+            target = self.aloha_target()
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            output = io.StringIO()
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 1, boot_id + "\n"
+                    ),
+                ),
+                mock.patch.object(provisioner, "stage"),
+                mock.patch("provision_portal.build"),
+                mock.patch.object(
+                    provisioner, "apply_kiosk_permissions"
+                ),
+                mock.patch.object(
+                    provisioner, "corepattern_exploit", return_value=True
+                ),
+                mock.patch.object(provisioner, "write_state"),
+                mock.patch.object(provisioner, "reboot"),
+                mock.patch.object(
+                    provisioner,
+                    "connect_after_reboot",
+                    return_value=boot_id,
+                ),
+                mock.patch.object(
+                    provisioner, "verify_across_two_reboots"
+                ) as verify,
+                mock.patch.dict(
+                    os.environ, {"PORTAL_SKIP_CLEAN_BOOT": "1"}
+                ),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.target = target
+                provisioner.provision()
+
+        verify.assert_called_once_with(first_boot=boot_id)
+        self.assertIn("PERMISSION_GRANTS_INSTALLED", output.getvalue())
+
+    def test_the_grant_pass_only_skips_verification_for_its_own_actions(
+        self,
+    ) -> None:
+        cases = (
+            ({"permission_grants": True}, False),
+            (
+                {"permission_grants": True, "persistent_wireless_adb": True},
+                True,
+            ),
+            (
+                {
+                    "permission_grants": True,
+                    "disable_adb_auth_timeout": True,
+                },
+                True,
+            ),
+            ({"permission_grants": True, "ota_prep": True}, False),
+            ({"permission_grants": True, "kiosk_permissions": True}, True),
+            ({"permission_grants": True, "kiosk_home": True}, True),
+            (
+                {"permission_grants": True, "system_theme_control": "dark"},
+                True,
+            ),
+        )
+        for options, expected in cases:
+            with self.subTest(options=options):
+                with tempfile.TemporaryDirectory() as temporary:
+                    provisioner = PortalProvisioner(
+                        "192.0.2.1:5555",
+                        1,
+                        pathlib.Path(temporary),
+                        **options,
+                    )
+                    self.assertEqual(
+                        provisioner.grant_run_needs_reboot_verification(),
+                        expected,
+                    )
+        with tempfile.TemporaryDirectory() as temporary:
+            configured = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+                persistent_wireless_adb=True,
+            )
+            configured.adb_framework_boot_configured = True
+            self.assertFalse(configured.grant_run_needs_reboot_verification())
+
+    def test_a_grant_run_that_installs_the_wireless_property_still_verifies(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+                persistent_wireless_adb=True,
+            )
+            provisioner.persist_wireless_adb = True
+            provisioner.adb_framework_boot_configured = True
+            self.assertTrue(provisioner.grant_run_needs_reboot_verification())
+
 
 class ScreenChecklistCliTest(unittest.TestCase):
     PACKAGE = "dev.portal.setupscreen"
@@ -3867,6 +5273,68 @@ class ScreenChecklistCliTest(unittest.TestCase):
             f"$ToolRoot = '{root}'\n"
             ". (Join-Path $ToolRoot 'OpenPortalTools.ps1')\n"
             + body
+        )
+
+    def ota_watch_script(self, server_lines: list[str]) -> str:
+        path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not path.is_file():
+            self.skipTest("the OTA revert script is not part of this checkout")
+        text = path.read_text(encoding="utf-8")
+        watcher = re.search(
+            r"function Watch-OtaProgress \{(.*?)^\}", text, re.S | re.M
+        )
+        if not watcher:
+            self.fail("the revert script has no progress watch function")
+        patterns = re.search(
+            r"\$script:OtaReadyPatterns = @\((.*?)\n\)", text, re.S
+        )
+        if not patterns:
+            self.fail("the revert script has no ready patterns")
+        lines = "\n".join(f"    '{line}'" for line in server_lines)
+        harness = """
+$script:ServerOutLog = 'server-out.log'
+$script:ServerErrLog = 'server-err.log'
+$script:ServerOutOffset = 0
+$script:ServerErrOffset = 0
+$script:AdbHintNextRun = 'Then run the revert script again.'
+$script:OtaReadyPatterns = @(__PATTERNS__
+)
+$script:Progress = New-Object System.Collections.Generic.List[string]
+$script:Steps = New-Object System.Collections.Generic.List[string]
+$script:ServerLines = @(
+__LINES__
+)
+$script:Reads = 0
+function Read-NewLogLines {
+    param([string]$Path, [ref]$Offset)
+    if ($Path -eq $script:ServerOutLog -and $script:Reads -eq 0) {
+        $script:Reads = 1
+        return $script:ServerLines
+    }
+    return @()
+}
+function Get-PortalBootId { param([int]$TimeoutSeconds = 30) return '11111111-2222-3333-4444-555555555555' }
+function Set-OtaScreenProgress { param([string]$Text) $script:Progress.Add($Text) }
+function Set-SetupScreenStep { param([int]$Phase, [string]$Key, [string]$State) $script:Steps.Add("$Phase/$Key=$State") }
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    if (($AdbArgs -join ' ') -match 'get-state') { return [pscustomobject]@{ Output = 'device'; Code = 0 } }
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+function Start-Sleep { param([int]$Seconds) }
+function Wait-PortalRestart { param([string]$PreviousBootId, [int]$TimeoutSeconds = 300) return 'back' }
+function Show-SetupScreen { }
+function Watch-OtaProgress {__WATCHER__
+}
+$result = Watch-OtaProgress -FirmwareBytes 1000 -TimeoutSeconds 0
+'READY: ' + $result.Ready
+foreach ($text in $script:Progress) { 'PROGRESS: ' + $text }
+foreach ($step in $script:Steps) { 'STEP: ' + $step }
+"""
+        return self.screen_harness(
+            harness.replace("__PATTERNS__", patterns.group(1))
+            .replace("__LINES__", lines)
+            .replace("__WATCHER__", watcher.group(1))
         )
 
     def run_screen_powershell(
@@ -4411,6 +5879,86 @@ class ScreenChecklistCliTest(unittest.TestCase):
             ]
             self.assertEqual(list(dict.fromkeys(names)), list(SCREEN_STEPS))
 
+    def test_a_refused_adb_boot_hook_never_records_the_persistence(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary), persistent_wireless_adb=True
+            )
+            target = self.corepattern_target()
+            helper_log = (
+                "portal-adb-boot: property ok=1 value=5555 action=append\n"
+                "portal-adb-boot: hook ok=0 reason=size\n"
+                "PORTAL_HELPER_END rc=0\n"
+            )
+            output = io.StringIO()
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments[1:3] == ["test", "-f"]:
+                    return subprocess.CompletedProcess(arguments, 1, "")
+                return subprocess.CompletedProcess(
+                    arguments, 0, self.BOOT_BEFORE + "\n"
+                )
+
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run),
+                mock.patch.object(provisioner, "stage"),
+                mock.patch("provision_portal.build"),
+                mock.patch.object(provisioner, "install_corepattern_runner"),
+                mock.patch.object(
+                    provisioner,
+                    "wait_corepattern_helper",
+                    side_effect=lambda attempt, boot_id: (
+                        provisioner.corepattern_helper_outcome(
+                            helper_log, None
+                        )
+                    ),
+                ),
+                mock.patch.object(
+                    provisioner, "install_uid1000_runtime_payload"
+                ),
+                mock.patch.object(provisioner, "prepare_camera_light_install"),
+                mock.patch.object(
+                    provisioner, "disable_adb_authorization_timeout"
+                ),
+                mock.patch.object(provisioner, "verify_requested_state"),
+                mock.patch.object(provisioner, "write_state"),
+                mock.patch.object(provisioner, "reboot_device"),
+                mock.patch.object(
+                    provisioner,
+                    "connect_after_reboot",
+                    return_value=self.BOOT_AFTER,
+                ),
+                mock.patch.object(provisioner, "push_text_atomic") as push,
+                mock.patch.object(
+                    provisioner, "verify_across_two_reboots"
+                ) as verify,
+                mock.patch.dict(os.environ),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                os.environ.pop("PORTAL_SKIP_CLEAN_BOOT", None)
+                provisioner.target = target
+                with self.assertRaises(ProvisionError):
+                    provisioner.provision()
+
+            verify.assert_not_called()
+            self.assertNotIn(
+                ADB_FRAMEWORK_BOOT_INSTALLED_REMOTE,
+                [call.args[1] for call in push.call_args_list],
+            )
+            self.assertIn(
+                "COREPATTERN_RESULT attempt=1 success=0 "
+                "reason=the helper refused the ADB boot hook: reason=size",
+                output.getvalue(),
+            )
+            self.assertNotIn("ADB_FRAMEWORK_BOOT_OK", output.getvalue())
+
     def test_a_failed_attempt_ticks_no_step_and_still_counts_down(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             provisioner = self.started(
@@ -4860,6 +6408,18 @@ class ScreenChecklistCliTest(unittest.TestCase):
                 "Loading the exploit. The Portal will restart twice.",
             ),
             (
+                {"permission_grants": True, "persistent_wireless_adb": True},
+                "Loading the exploit. The Portal will restart three times.",
+            ),
+            (
+                {"permission_grants": True, "ota_prep": True},
+                "Loading the exploit",
+            ),
+            (
+                {"permission_grants": True, "kiosk_permissions": True},
+                "Loading the exploit. The Portal will restart three times.",
+            ),
+            (
                 {"persistent_wireless_adb": True},
                 "Loading the exploit. The Portal will restart three times.",
             ),
@@ -4872,6 +6432,68 @@ class ScreenChecklistCliTest(unittest.TestCase):
                     self.assertEqual(
                         provisioner.clean_boot_countdown_reason(), expected_reason
                     )
+
+    def test_a_mixed_grant_run_announces_its_third_restart(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(
+                pathlib.Path(temporary),
+                permission_grants=True,
+                kiosk_permissions=True,
+            )
+            target = self.corepattern_target()
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            output = io.StringIO()
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 1, boot_id + "\n"
+                    ),
+                ),
+                mock.patch.object(provisioner, "stage"),
+                mock.patch("provision_portal.build"),
+                mock.patch.object(
+                    provisioner, "apply_kiosk_permissions"
+                ),
+                mock.patch.object(
+                    provisioner, "corepattern_exploit", return_value=True
+                ),
+                mock.patch.object(provisioner, "write_state"),
+                mock.patch.object(provisioner, "reboot") as reboot,
+                mock.patch.object(
+                    provisioner,
+                    "connect_after_reboot",
+                    return_value=boot_id,
+                ),
+                mock.patch.object(
+                    provisioner, "verify_across_two_reboots"
+                ) as verify,
+                mock.patch.dict(os.environ),
+                mock.patch("provision_portal.time.sleep"),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                os.environ.pop("PORTAL_SKIP_CLEAN_BOOT", None)
+                reboot.return_value = (boot_id, boot_id)
+                provisioner.target = target
+                provisioner.provision()
+
+            reboot.assert_called_once()
+            self.assertEqual(
+                reboot.call_args.kwargs,
+                {
+                    "reason": (
+                        "Loading the exploit. The Portal will restart "
+                        "three times."
+                    ),
+                    "seconds": 10,
+                },
+            )
+            verify.assert_called_once_with(first_boot=boot_id)
 
     def test_the_address_discovery_retry_restart_carries_its_reason(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -5823,6 +7445,26 @@ try { $null = Get-AppVerifierState; 'STATE3: read did not fail' } catch { 'STATE
         self.assertIn("Restore-AppVerifier", cleanup.group(1))
         self.assertIn('$saved.PSObject.Properties["verifier"]', cleanup.group(1))
 
+    def test_the_revert_reads_the_verifier_state_before_the_setup_screen_can_change_it(
+        self,
+    ) -> None:
+        path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not path.is_file():
+            self.skipTest("the OTA revert script is not part of this checkout")
+        text = path.read_text(encoding="utf-8")
+        self.assertEqual(
+            text.count("$verifier = Get-AppVerifierState"), 1, str(path)
+        )
+        capture = text.index("$verifier = Get-AppVerifierState")
+        screen = re.search(r"^[ \t]*Start-SetupScreen[ \t]*$", text, re.M)
+        if not screen:
+            self.fail("the revert script never puts the setup screen up")
+        self.assertLess(capture, screen.start(), str(path))
+        # The state read here is the one the snapshot holds and the end of the
+        # run puts back, so it must not be re-read once anything has changed it.
+        self.assertIn("-Verifier $verifier", text, str(path))
+        self.assertIn("$script:VerifierBefore = $verifier", text, str(path))
+
     def test_the_revert_refuses_a_failed_read_of_the_verifier_package_state(self) -> None:
         path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
         if not path.is_file():
@@ -5935,7 +7577,18 @@ if ($null -eq $script:Restored) { 'NEW-RESTORED: none' } else { 'NEW-RESTORED: '
         )
         result = self.run_screen_powershell(script)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("OLD-RESTORED: none", result.stdout)
+        old_restored = re.search(r"^OLD-RESTORED: (.*)$", result.stdout, re.M)
+        if not old_restored:
+            self.fail("the harness printed no result for the old snapshot")
+        self.assertEqual(
+            json.loads(old_restored.group(1)),
+            {
+                "package_verifier_enable": "0",
+                "verifier_verify_adb_installs": "0",
+                "app_verifier_present": True,
+                "app_verifier_disabled": True,
+            },
+        )
         self.assertEqual(
             result.stdout.count("do not include the app verification state"), 1
         )
@@ -5955,6 +7608,68 @@ if ($null -eq $script:Restored) { 'NEW-RESTORED: none' } else { 'NEW-RESTORED: '
             },
         )
 
+    def test_the_revert_puts_back_the_verifier_state_it_found_when_the_snapshot_has_none(
+        self,
+    ) -> None:
+        path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not path.is_file():
+            self.skipTest("the OTA revert script is not part of this checkout")
+        text = path.read_text(encoding="utf-8")
+        cleanup = re.search(r"function Invoke-Cleanup \{(.*?)^\}", text, re.S | re.M)
+        if not cleanup:
+            self.fail("the revert script has no cleanup")
+        script = self.screen_harness(
+            """
+$script:Commands = New-Object System.Collections.Generic.List[string]
+$script:Restored = $null
+function Read-SessionState { return $script:SavedState }
+function Mark-SessionStateRestored { }
+function Restore-AppVerifier { param($State) $script:Restored = $State }
+function Stop-OtaServerProcess { }
+function Stop-Guard { }
+function Wait-GuardTunnelGone { param([int]$TimeoutSeconds = 60) return 'gone' }
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $script:Commands.Add(($AdbArgs -join ' '))
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+function Invoke-Cleanup {"""
+            + cleanup.group(1)
+            + """
+}
+$script:VerifierBefore = [pscustomobject]@{
+    package_verifier_enable = '1'; verifier_verify_adb_installs = 'null'
+    app_verifier_present = $true; app_verifier_disabled = $false
+}
+$script:SavedState = [pscustomobject]@{
+    schema = 2; mode = 'off'; specifier = 'null'; always_on_vpn_app = ''; restored = $false
+}
+$script:CleanedUp = $false
+$script:GuardStarted = $false
+$script:SessionStateInUse = $true
+$script:AlwaysOnVpnSet = $false
+$script:AlwaysOnVpnBefore = ''
+$script:ServerProcess = $null
+Invoke-Cleanup
+if ($null -eq $script:Restored) { 'FOUND-RESTORED: none' } else { 'FOUND-RESTORED: ' + ($script:Restored | ConvertTo-Json -Compress) }
+"""
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        restored = re.search(r"^FOUND-RESTORED: (.*)$", result.stdout, re.M)
+        if not restored:
+            self.fail("the harness printed no result for the state the run found")
+        self.assertEqual(
+            json.loads(restored.group(1)),
+            {
+                "package_verifier_enable": "1",
+                "verifier_verify_adb_installs": "null",
+                "app_verifier_present": True,
+                "app_verifier_disabled": False,
+            },
+        )
+        self.assertIn("The state this run found is put back instead", result.stdout)
+
     def test_the_revert_tells_a_portal_that_did_not_restart_what_to_do(self) -> None:
         path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
         if not path.is_file():
@@ -5969,6 +7684,453 @@ if ($null -eq $script:Restored) { 'NEW-RESTORED: none' } else { 'NEW-RESTORED: '
         self.assertNotIn("Write-AdbRecoveryHint", branch, str(path))
         gone_branch = text[gone : text.index("Wait-PortalReady -TimeoutSeconds 180", gone)]
         self.assertIn("Write-AdbRecoveryHint", gone_branch, str(path))
+
+    def test_disable_app_verifier_leaves_a_portal_without_the_package_alone(
+        self,
+    ) -> None:
+        script = self.screen_harness(
+            """
+$script:Commands = New-Object System.Collections.Generic.List[string]
+$script:PackageListed = $false
+$script:PackageDisabled = $false
+function Invoke-Adb {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $script:Commands.Add(($AdbArgs -join ' '))
+}
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $joined = $AdbArgs -join ' '
+    $script:Commands.Add($joined)
+    if ($joined -match 'pm list packages -u com\\.facebook\\.appverifier') {
+        $out = if ($script:PackageListed) { 'package:com.facebook.appverifier' } else { '' }
+        return [pscustomobject]@{ Output = $out; Code = 0 }
+    }
+    if ($joined -match 'pm list packages -d -u') {
+        $out = if ($script:PackageDisabled) { 'package:com.facebook.appverifier' } else { '' }
+        return [pscustomobject]@{ Output = $out; Code = 0 }
+    }
+    return [pscustomobject]@{ Output = '0'; Code = 0 }
+}
+Disable-AppVerifier
+foreach ($command in $script:Commands) { 'ABSENT: ' + $command }
+$script:Commands.Clear()
+$script:PackageListed = $true
+$script:PackageDisabled = $true
+Disable-AppVerifier
+foreach ($command in $script:Commands) { 'DISABLED: ' + $command }
+$script:Commands.Clear()
+$script:PackageDisabled = $false
+Disable-AppVerifier
+foreach ($command in $script:Commands) { 'ENABLED: ' + $command }
+"""
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        absent = re.findall(r"^ABSENT: (.*)$", result.stdout, re.M)
+        self.assertTrue(absent, result.stdout)
+        self.assertFalse(
+            [command for command in absent if "disable-user" in command], absent
+        )
+        already_disabled = re.findall(r"^DISABLED: (.*)$", result.stdout, re.M)
+        self.assertFalse(
+            [command for command in already_disabled if "disable-user" in command],
+            already_disabled,
+        )
+        enabled = re.findall(r"^ENABLED: (.*)$", result.stdout, re.M)
+        self.assertIn(
+            "shell pm disable-user --user 0 com.facebook.appverifier", enabled
+        )
+
+    def test_disable_app_verifier_refuses_a_failed_presence_read(self) -> None:
+        script = self.screen_harness(
+            """
+$script:Commands = New-Object System.Collections.Generic.List[string]
+function Invoke-Adb {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $script:Commands.Add(($AdbArgs -join ' '))
+}
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $joined = $AdbArgs -join ' '
+    $script:Commands.Add($joined)
+    if ($joined -match 'pm list packages -u com\\.facebook\\.appverifier') {
+        return [pscustomobject]@{ Output = 'error: device offline'; Code = 1 }
+    }
+    return [pscustomobject]@{ Output = '0'; Code = 0 }
+}
+try {
+    Disable-AppVerifier
+    'RESULT: returned'
+} catch {
+    'RESULT: ' + $_.Exception.Message
+}
+foreach ($command in $script:Commands) { 'CMD: ' + $command }
+"""
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        answer = re.search(r"^RESULT: (.*)$", result.stdout, re.M)
+        if not answer:
+            self.fail("the harness printed no result")
+        self.assertIn(
+            "Could not read whether Meta's app verifier package is there",
+            answer.group(1),
+        )
+        commands = re.findall(r"^CMD: (.*)$", result.stdout, re.M)
+        self.assertFalse(
+            [command for command in commands if "disable-user" in command], commands
+        )
+
+    def test_disable_app_verifier_refuses_a_failed_disabled_list_read(self) -> None:
+        script = self.screen_harness(
+            """
+$script:Commands = New-Object System.Collections.Generic.List[string]
+function Invoke-Adb {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $script:Commands.Add(($AdbArgs -join ' '))
+}
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $joined = $AdbArgs -join ' '
+    $script:Commands.Add($joined)
+    if ($joined -match 'pm list packages -u com\\.facebook\\.appverifier') {
+        return [pscustomobject]@{ Output = 'package:com.facebook.appverifier'; Code = 0 }
+    }
+    if ($joined -match 'pm list packages -d -u') {
+        return [pscustomobject]@{ Output = 'error: device offline'; Code = 1 }
+    }
+    return [pscustomobject]@{ Output = '0'; Code = 0 }
+}
+try {
+    Disable-AppVerifier
+    'RESULT: returned'
+} catch {
+    'RESULT: ' + $_.Exception.Message
+}
+foreach ($command in $script:Commands) { 'CMD: ' + $command }
+"""
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        answer = re.search(r"^RESULT: (.*)$", result.stdout, re.M)
+        if not answer:
+            self.fail("the harness printed no result")
+        self.assertIn(
+            "Could not read whether Meta's app verifier package is disabled",
+            answer.group(1),
+        )
+        commands = re.findall(r"^CMD: (.*)$", result.stdout, re.M)
+        self.assertFalse(
+            [command for command in commands if "disable-user" in command], commands
+        )
+
+    def test_the_verifier_package_read_is_shared_with_the_revert_script(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        revert = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not tools.is_file() or not revert.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        self.assertIn(
+            "function Get-AppVerifierPackageState",
+            tools.read_text(encoding="utf-8"),
+        )
+        getter = re.search(
+            r"function Get-AppVerifierState \{(.*?)^\}",
+            revert.read_text(encoding="utf-8"),
+            re.S | re.M,
+        )
+        if not getter:
+            self.fail("the revert script has no app verifier state function")
+        self.assertIn("Get-AppVerifierPackageState", getter.group(1))
+        self.assertNotIn("pm list packages", getter.group(1))
+
+    def test_the_cleanup_says_which_run_the_restored_settings_came_from(self) -> None:
+        path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not path.is_file():
+            self.skipTest("the OTA revert script is not part of this checkout")
+        text = path.read_text(encoding="utf-8")
+        cleanup = re.search(r"function Invoke-Cleanup \{(.*?)^\}", text, re.S | re.M)
+        if not cleanup:
+            self.fail("the revert script has no cleanup")
+        script = self.screen_harness(
+            """
+$script:Commands = New-Object System.Collections.Generic.List[string]
+$script:Restored = $null
+function Read-SessionState { return $script:SavedState }
+function Mark-SessionStateRestored { }
+function Restore-AppVerifier { param($State) $script:Restored = $State }
+function Stop-OtaServerProcess { }
+function Stop-Guard { }
+function Wait-GuardTunnelGone { param([int]$TimeoutSeconds = 60) return 'gone' }
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $script:Commands.Add(($AdbArgs -join ' '))
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+function Invoke-Cleanup {"""
+            + cleanup.group(1)
+            + """
+}
+$script:SavedState = [pscustomobject]@{
+    schema = 3; mode = 'null'; specifier = 'null'; always_on_vpn_app = ''
+    verifier = [pscustomobject]@{
+        package_verifier_enable = '1'; verifier_verify_adb_installs = 'null'
+        app_verifier_present = $true; app_verifier_disabled = $false
+    }
+    restored = $false
+}
+$script:VerifierBefore = [pscustomobject]@{
+    package_verifier_enable = '0'; verifier_verify_adb_installs = '0'
+    app_verifier_present = $false; app_verifier_disabled = $false
+}
+$script:GuardStarted = $false
+$script:SessionStateInUse = $true
+$script:AlwaysOnVpnSet = $false
+$script:AlwaysOnVpnBefore = ''
+$script:ServerProcess = $null
+'MARKER-EARLIER'
+$script:CleanedUp = $false
+$script:SessionStateFromEarlierRun = $true
+Invoke-Cleanup
+'MARKER-THIS-RUN'
+$script:CleanedUp = $false
+$script:SessionStateFromEarlierRun = $false
+Invoke-Cleanup
+"""
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        earlier, _, this_run = result.stdout.partition("MARKER-THIS-RUN")
+        self.assertIn("MARKER-EARLIER", earlier)
+        earlier = earlier.split("MARKER-EARLIER", 1)[1]
+        self.assertIn(
+            "The Portal's Private DNS setting is back the way an earlier run found it.",
+            earlier,
+        )
+        self.assertIn(
+            "The Portal's always-on VPN setting is back the way an earlier run found it.",
+            earlier,
+        )
+        self.assertIn(
+            "The Portal's app verification settings are back the way an earlier run found them.",
+            earlier,
+        )
+        self.assertIn(
+            "Removing the Portal's Private DNS setting (an earlier run found it not set).",
+            earlier,
+        )
+        self.assertNotIn("this run found", earlier)
+        self.assertIn(
+            "The Portal's Private DNS setting is back the way this run found it.",
+            this_run,
+        )
+        self.assertIn(
+            "The Portal's always-on VPN setting is back the way this run found it.",
+            this_run,
+        )
+        self.assertIn(
+            "The Portal's app verification settings are back the way this run found them.",
+            this_run,
+        )
+        self.assertIn(
+            "Removing the Portal's Private DNS setting (this run found it not set).",
+            this_run,
+        )
+        self.assertNotIn("an earlier run found", this_run)
+
+    def test_the_revert_puts_the_dns_setting_back_from_what_the_run_found(self) -> None:
+        path = ROOT.parent / "ota-server/Revert-PortalFirmware.ps1"
+        if not path.is_file():
+            self.skipTest("the OTA revert script is not part of this checkout")
+        text = path.read_text(encoding="utf-8")
+        cleanup = re.search(r"function Invoke-Cleanup \{(.*?)^\}", text, re.S | re.M)
+        if not cleanup:
+            self.fail("the revert script has no cleanup")
+        script = self.screen_harness(
+            """
+$script:Commands = New-Object System.Collections.Generic.List[string]
+function Read-SessionState { return $null }
+function Mark-SessionStateRestored { }
+function Restore-AppVerifier { param($State) }
+function Stop-OtaServerProcess { }
+function Stop-Guard { }
+function Wait-GuardTunnelGone { param([int]$TimeoutSeconds = 60) return 'gone' }
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $script:Commands.Add(($AdbArgs -join ' '))
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+function Invoke-Cleanup {"""
+            + cleanup.group(1)
+            + """
+}
+$script:GuardStarted = $false
+$script:SessionStateInUse = $true
+$script:SessionStateFromEarlierRun = $false
+$script:AlwaysOnVpnSet = $false
+$script:AlwaysOnVpnBefore = ''
+$script:VerifierBefore = $null
+$script:ServerProcess = $null
+$script:DnsModeBefore = 'hostname'
+$script:DnsSet = $true
+$script:CleanedUp = $false
+'MARKER-FOUND'
+Invoke-Cleanup
+foreach ($command in $script:Commands) { 'FOUND-CMD: ' + $command }
+$script:Commands.Clear()
+$script:DnsModeBefore = 'null'
+$script:CleanedUp = $false
+'MARKER-UNSET'
+Invoke-Cleanup
+foreach ($command in $script:Commands) { 'UNSET-CMD: ' + $command }
+$script:Commands.Clear()
+$script:DnsModeBefore = $null
+$script:DnsSet = $false
+$script:CleanedUp = $false
+'MARKER-UNCHANGED'
+Invoke-Cleanup
+foreach ($command in $script:Commands) { 'UNCHANGED-CMD: ' + $command }
+"""
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        found, _, rest = result.stdout.partition("MARKER-UNSET")
+        unset, _, unchanged = rest.partition("MARKER-UNCHANGED")
+        self.assertIn(
+            "FOUND-CMD: shell settings put global private_dns_mode hostname", found
+        )
+        self.assertIn("Private DNS is back to 'hostname'.", found)
+        self.assertIn("UNSET-CMD: shell settings delete global private_dns_mode", unset)
+        self.assertIn(
+            "Removing the Portal's Private DNS setting (this run found it not set).",
+            unset,
+        )
+        self.assertIn(
+            "The Portal's Private DNS setting is back the way this run found it.",
+            unset,
+        )
+        self.assertNotIn("private_dns", unchanged)
+
+    def test_the_revert_download_percent_ignores_a_look_at_the_end_of_the_file(
+        self,
+    ) -> None:
+        script = self.ota_watch_script([
+            "MITM GET /old-ota.zip sni=portalupdates.facebook.com alpn=http/1.1 range=bytes=990-999",
+            "SENT old-ota.zip 1000/1000 (100%)",
+            "SERVED old-ota.zip 990-999 (10 bytes)",
+        ])
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        progress = re.findall(r"^PROGRESS: (.*)$", result.stdout, re.M)
+        steps = re.findall(r"^STEP: (.*)$", result.stdout, re.M)
+        self.assertFalse([text for text in progress if "100%" in text], progress)
+        self.assertFalse([step for step in steps if "download=done" in step], steps)
+        self.assertFalse([step for step in steps if "install=active" in step], steps)
+
+    def test_the_revert_download_percent_recovers_after_a_look_at_the_file(
+        self,
+    ) -> None:
+        script = self.ota_watch_script([
+            "MITM GET /old-ota.zip sni=portalupdates.facebook.com alpn=http/1.1 range=bytes=990-999",
+            "SENT old-ota.zip 1000/1000 (100%)",
+            "SERVED old-ota.zip 990-999 (10 bytes)",
+            "MITM GET /old-ota.zip sni=portalupdates.facebook.com alpn=http/1.1 range=None",
+            "SENT old-ota.zip 250/1000 (25%)",
+            "SENT old-ota.zip 1000/1000 (100%)",
+            "SERVED old-ota.zip 0-999 (1000 bytes)",
+        ])
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        progress = re.findall(r"^PROGRESS: (.*)$", result.stdout, re.M)
+        steps = re.findall(r"^STEP: (.*)$", result.stdout, re.M)
+        self.assertIn("Firmware download: 25%", progress)
+        self.assertIn("Firmware download: 100%", progress)
+        self.assertIn("7/download=done", steps)
+        self.assertIn("7/install=active", steps)
+
+    def test_the_revert_download_percent_counts_a_resume_that_continues_the_file(
+        self,
+    ) -> None:
+        script = self.ota_watch_script([
+            "MITM GET /old-ota.zip sni=portalupdates.facebook.com alpn=http/1.1 range=None",
+            "SENT old-ota.zip 250/1000 (25%)",
+            "MITM GET /old-ota.zip sni=portalupdates.facebook.com alpn=http/1.1 range=bytes=250-",
+            "SENT old-ota.zip 500/1000 (50%)",
+            "SENT old-ota.zip 1000/1000 (100%)",
+            "SERVED old-ota.zip 250-999 (750 bytes)",
+        ])
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        progress = re.findall(r"^PROGRESS: (.*)$", result.stdout, re.M)
+        steps = re.findall(r"^STEP: (.*)$", result.stdout, re.M)
+        self.assertEqual(
+            progress,
+            [
+                "Firmware download: 25%",
+                "Firmware download: 50%",
+                "Firmware download: 100%",
+                "Firmware installing...",
+            ],
+        )
+        self.assertIn("7/download=done", steps)
+
+    def test_the_revert_download_percent_counts_a_resume_from_an_earlier_run(
+        self,
+    ) -> None:
+        script = self.ota_watch_script([
+            "MITM GET /old-ota.zip sni=portalupdates.facebook.com alpn=http/1.1 range=bytes=400-",
+            "SENT old-ota.zip 500/1000 (50%)",
+            "SENT old-ota.zip 1000/1000 (100%)",
+            "SERVED old-ota.zip 400-999 (600 bytes)",
+        ])
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        progress = re.findall(r"^PROGRESS: (.*)$", result.stdout, re.M)
+        steps = re.findall(r"^STEP: (.*)$", result.stdout, re.M)
+        self.assertEqual(
+            progress,
+            [
+                "Firmware download: 50%",
+                "Firmware download: 100%",
+                "Firmware installing...",
+            ],
+        )
+        self.assertIn("7/download=done", steps)
+        self.assertIn("7/install=active", steps)
+
+    def test_the_setup_screen_note_names_the_runs_that_keep_the_check_off(
+        self,
+    ) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Install-SetupScreen \{(.*?)^\}",
+            tools.read_text(encoding="utf-8"),
+            re.S | re.M,
+        )
+        if not body:
+            self.fail("the helper has no setup screen installer")
+        note = body.group(1)
+        self.assertNotIn("The run turns that check off later anyway", note)
+        self.assertIn("phase 1", note)
+        self.assertIn("left with it off", note)
+        self.assertIn("read it first", note)
+
+    def test_the_readme_lists_the_network_check_before_the_update_server(
+        self,
+    ) -> None:
+        path = ROOT.parent / "ota-server/README.txt"
+        if not path.is_file():
+            self.skipTest("the OTA revert readme is not part of this checkout")
+        text = path.read_text(encoding="utf-8")
+        section = text[text.index("What you will see"):]
+        step = re.search(r"^2\. (.*?)(?=\n3\. )", section, re.M | re.S)
+        if not step:
+            self.fail("the readme has no second step under 'What you will see'")
+        line = " ".join(step.group(1).split())
+        self.assertIn("same network", line)
+        self.assertIn("update server", line)
+        self.assertLess(line.index("same network"), line.index("update server"))
 
     @staticmethod
     def step_table_keys(text: str) -> dict[int, set[str]]:
