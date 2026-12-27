@@ -29,6 +29,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -52,6 +53,7 @@ public final class SetupActivity extends Activity {
     private static final String EXTRA_SUBSTATE = "substate";
     private static final String EXTRA_COUNTDOWN = "countdown";
     private static final String EXTRA_COUNTDOWN_REASON = "countdownreason";
+    private static final String EXTRA_COUNTDOWN_TOKEN = "countdowntoken";
     private static final String EXTRA_DIALOG = "dialog";
     private static final String EXTRA_DIALOG_TOKEN = "dialogtoken";
     static final String EXTRA_NO_WAKE = "nowake";
@@ -154,6 +156,7 @@ public final class SetupActivity extends Activity {
     private TextView countdownNumber;
     private TextView countdownReasonView;
     private TextView countdownNotice;
+    private Button rebootNowButton;
 
     private List<Group> groups = Collections.emptyList();
     private String title = DEFAULT_TITLE;
@@ -162,6 +165,7 @@ public final class SetupActivity extends Activity {
     private boolean finished;
     private String countdown = "";
     private String countdownReason = "";
+    private String countdownToken = "";
     private boolean slowRestartShown;
     private AlertDialog needsInternetDialog;
     private String dialogToken = "";
@@ -269,6 +273,8 @@ public final class SetupActivity extends Activity {
         countdown = countdownText == null ? "" : countdownText;
         String reasonText = intent.getStringExtra(EXTRA_COUNTDOWN_REASON);
         countdownReason = reasonText == null ? "" : reasonText;
+        String tokenText = intent.getStringExtra(EXTRA_COUNTDOWN_TOKEN);
+        countdownToken = tokenText == null ? "" : tokenText;
         boolean tick = !isBlank(countdown);
         if (countdownText != null || intent.hasExtra(EXTRA_STATE) || intent.hasExtra(EXTRA_SUBSTEP)
                 || intent.hasExtra(EXTRA_DIALOG)) {
@@ -724,6 +730,7 @@ public final class SetupActivity extends Activity {
             countdownPanel.setVisibility(View.GONE);
             return;
         }
+        rebootNowButton.setVisibility(slowRestartShown ? View.GONE : View.VISIBLE);
         if (slowRestartShown) {
             countdownLabel.setVisibility(View.GONE);
             countdownNumber.setVisibility(View.GONE);
@@ -887,6 +894,20 @@ public final class SetupActivity extends Activity {
         panel.addView(countdownNotice, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        rebootNowButton = createActionButton("Reboot now", COLOR_BACKGROUND, COLOR_MARK_ACTIVE);
+        rebootNowButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View clicked) {
+                Log.i(TAG, "REBOOT_NOW token=" + countdownToken);
+            }
+        });
+        LinearLayout.LayoutParams rebootParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        rebootParams.topMargin = dp(28);
+        rebootParams.gravity = Gravity.CENTER_HORIZONTAL;
+        panel.addView(rebootNowButton, rebootParams);
         return panel;
     }
 
@@ -1125,7 +1146,41 @@ public final class SetupActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT);
         hintParams.topMargin = dp(6);
         banner.addView(hint, hintParams);
+
+        Button exitButton = createActionButton("Exit", COLOR_ERROR_BACKGROUND, COLOR_ERROR_MESSAGE);
+        exitButton.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View clicked) {
+                exitApp();
+            }
+        });
+        LinearLayout.LayoutParams exitParams = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+        exitParams.topMargin = dp(14);
+        banner.addView(exitButton, exitParams);
         return banner;
+    }
+
+    // The Exit button on the error banner: the user is done with the screen, so it closes and
+    // stays closed (the same memory a give-up leaves) until a later run puts it back.
+    private void exitApp() {
+        setPcGone(this);
+        finish();
+    }
+
+    // A large, plain button for the two things the user may ask for on the screen: closing it
+    // after a failure, and skipping the rest of a restart countdown.
+    private Button createActionButton(String text, int textColor, int backgroundColor) {
+        Button button = new Button(this);
+        button.setText(text);
+        button.setTextColor(textColor);
+        button.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        button.setTypeface(Typeface.DEFAULT_BOLD);
+        button.setAllCaps(false);
+        button.setBackgroundColor(backgroundColor);
+        button.setPadding(dp(40), dp(14), dp(40), dp(14));
+        return button;
     }
 
     // A state that reports an error clears the needs-internet dialog; a dialog extra shows or

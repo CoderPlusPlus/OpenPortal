@@ -72,6 +72,13 @@
     uid1000-helper) on a Linux host (WSL counts), then run OpenPortal without
     -Rebuild.
 
+.PARAMETER SimulateFailure
+    Diagnostic only. After the Portal's checklist screen is up, stop the run with a
+    failure on the first phase it reaches, instead of doing that phase's work, so the
+    Portal's failure screen and its Exit button can be checked on demand. Use it with
+    -Phases 2, which needs no build tools, to do that without changing the Portal. Off
+    by default.
+
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File .\OpenPortal.ps1
 
@@ -89,6 +96,7 @@ param(
     [string]$LogRoot = "$env:LOCALAPPDATA\Temp\opencode\portal-provision",
     [int]$Attempts = 12,
     [switch]$Rebuild,
+    [switch]$SimulateFailure,
 
     # Phase 2 inputs (real Google stack; no stub). Empty = auto-find in -PlayDir,
     # then a bundled "stack" folder, then Downloads\play.
@@ -420,7 +428,9 @@ function Invoke-Phase2 {
     }
     Set-SetupScreenStep -Phase 2 -Key "framework" -State "done"
 
-    # GMS: skip only when the wanted version is already installed.
+    # GMS: install unless the Portal already holds a copy whose version is the same as
+    # or newer than the stack's. Android refuses to downgrade a package, and Google
+    # Play keeps GMS current on a Portal that already has it.
     Set-SetupScreenStep -Phase 2 -Key "services" -State "active"
     $wantGms = if ($gms -match "com\.google\.android\.gms_(\d+\.\d+\.\d+)") { $Matches[1] } else { "" }
     $haveGms = ""
@@ -428,7 +438,7 @@ function Invoke-Phase2 {
         $d = (Invoke-AdbQuiet shell dumpsys package com.google.android.gms).Output
         if ($d -match "versionName=([^\s]+)") { $haveGms = $Matches[1] }
     }
-    if ($haveGms -and $wantGms -and $haveGms.StartsWith($wantGms)) {
+    if ($haveGms -and $wantGms -and (Test-VersionAtLeast $haveGms $wantGms)) {
         Write-Host "com.google.android.gms $haveGms already installed; skipping"
     } else {
         Install-Apk $gms "com.google.android.gms"
@@ -1321,6 +1331,9 @@ try {
             Start-SetupScreenPhase $ph.n
             Update-SetupScreen
             $null = New-LogDir
+            if ($SimulateFailure) {
+                throw "The run was asked to stop here, so the Portal's failure screen and its Exit button can be checked."
+            }
             & $ph.run
             $ran += $ph.n
             Complete-SetupScreenPhase

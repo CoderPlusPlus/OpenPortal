@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+import uuid
 import zipfile
 
 if sys.version_info < (3, 9):
@@ -327,7 +328,7 @@ SCREEN_STEPS = (
     SCREEN_STEP_APPLY_RESTART,
     SCREEN_STEP_VERIFY_RESTART,
 )
-SCREEN_COUNTDOWN_SECONDS = 3
+SCREEN_COUNTDOWN_SECONDS = 10
 
 
 class ProvisionError(RuntimeError):
@@ -919,17 +920,40 @@ class PortalProvisioner:
     def screen_countdown(
         self, reason: str = "", seconds: int = SCREEN_COUNTDOWN_SECONDS
     ) -> None:
-        """Count the Portal down to a restart this run is about to make."""
+        """Count the Portal down to a restart this run is about to make.
+
+        Every count carries a token, and the screen's own "Reboot now" button logs
+        that token back, so a press ends the count and the caller's restart happens
+        at once.
+        """
         if not self.screen_package:
             return
+        token = self.screen_token()
         for remaining in range(seconds, 0, -1):
             text = f"Rebooting in {remaining}..."
             print(text, flush=True)
-            extras = f"--es countdown '{text}'"
+            extras = f"--es countdown '{text}' --es countdowntoken '{token}'"
             if reason:
                 extras = f"{extras} --es countdownreason '{reason}'"
             self.screen_send(extras)
             time.sleep(1)
+            if self.screen_reboot_now(token):
+                print("The Portal asked to restart now.", flush=True)
+                return
+
+    def screen_token(self) -> str:
+        """A fresh marker for one countdown, so an earlier press cannot be taken for it."""
+        return uuid.uuid4().hex
+
+    def screen_reboot_now(self, token: str) -> bool:
+        """True when the screen asked for the restart to happen now."""
+        try:
+            result = self.adb_run(
+                ["shell", "logcat", "-d", "-s", "PortalSetupScreen:I"], timeout=10
+            )
+        except ProvisionError:
+            return False
+        return result.returncode == 0 and f"REBOOT_NOW token={token}" in result.stdout
 
     def screen_finish_steps(self) -> None:
         """Finish the steps the run never reached, so none is left waiting.
@@ -978,10 +1002,10 @@ class PortalProvisioner:
         """The reason and seconds the attempt's clean boot counts down with.
 
         A run that owns the checklist names the clean boot as one of its own
-        steps, so it carries no reason line and uses the short count.
+        steps, so it carries no reason line.
         """
         reason = "" if self.screen_steps else self.clean_boot_countdown_reason()
-        seconds = SCREEN_COUNTDOWN_SECONDS if self.screen_steps else 10
+        seconds = SCREEN_COUNTDOWN_SECONDS
         return reason, seconds
 
     def reboot_device(
@@ -7671,7 +7695,7 @@ class PortalProvisioner:
         # The checklist names one verification restart, so both reboots this call
         # can make are that one check.
         countdown_reason = "" if self.screen_steps else "Checking the changes stick"
-        countdown_seconds = SCREEN_COUNTDOWN_SECONDS if self.screen_steps else 10
+        countdown_seconds = SCREEN_COUNTDOWN_SECONDS
         if first_boot is None:
             _, first_boot = self.reboot(
                 SCREEN_STEP_VERIFY_RESTART,

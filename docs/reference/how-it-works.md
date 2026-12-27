@@ -149,20 +149,21 @@ steps.
 Every other run the scripts start while the checklist is up still announces its restarts: the
 provisioner counts the Portal down on the screen before each one, prints a line in the script's
 window for each count, and shows the checklist again as soon as the Portal answers after the
-restart, instead of waiting for the screen to come back by itself. The run that makes the
-restart decides how long a count is and whether it carries a reason line, not the wording on
-the checklist: a restart that belongs to a step the run itself owns and ticks counts from three
-and carries no reason line, because the screen already says what that step does, while a
-restart made by a run that does not own the step carries a short reason under the count and
-counts from ten, so the screen says why the Portal is going dark. A nested run's clean boot
-shows the difference: phase 1's group names that restart as "Starting from a clean boot", but
-the nested run does not own that step, so its countdown carries a reason and counts from ten. A
-count the Portal has not answered for a few seconds gives way to a message telling the user to
-hold the power button to shut the Portal down normally and turn it back on, which the run's
-next update replaces with whatever is current. That covers the runs that set up the wireless
-recovery channel, grant the permissions and patch Messenger, and the smaller runs the
-provisioner starts inside them. A run that does not do the root work ticks none of the five
-steps, so the first phase's steps are not disturbed.
+restart, instead of waiting for the screen to come back by itself. Every countdown counts from ten,
+and a "Reboot now" button under the count restarts the Portal at once when the user taps it,
+rather than waiting the count out. Whether a count carries a reason line is decided by the run
+that makes the restart, not the wording on the checklist: a restart that belongs to a step the
+run itself owns and ticks carries no reason line, because the screen already says what that step
+does, while a restart made by a run that does not own the step carries a short reason under the
+count, so the screen says why the Portal is going dark. A nested run's clean boot shows the
+difference: phase 1's group names that restart as "Starting from a clean boot", but the nested
+run does not own that step, so its countdown carries a reason. A count the Portal has not
+answered for a few seconds gives way to a message telling the user to hold the power button to
+shut the Portal down normally and turn it back on, which the run's next update replaces with
+whatever is current. That covers the runs that set up the wireless recovery channel, grant the
+permissions and patch Messenger, and the smaller runs the provisioner starts inside them. A run
+that does not do the root work ticks none of the five steps, so the first phase's steps are not
+disturbed.
 
 The screen is a display apart from one question, and the user otherwise only talks to the
 script. It remembers its last state and comes back by itself after a reboot while the run is
@@ -177,9 +178,10 @@ and it comes back when they return to the checklist. Cancel stops the run, which
 PC what it needs. While a run is unfinished the screen also carries a red warning at the top
 not to turn the Portal off or restart it, which is not shown once the run has finished or has
 failed. When a run fails or is stopped before it finishes, the reason appears on it in a red
-banner, the step that was running is marked in red, and the app stays on the Portal until a
-later successful run removes it. If its APK is missing, the run carries on and says so; the
-checklist is never allowed to fail the setup.
+banner, the step that was running is marked in red, and the banner carries an Exit button
+that closes the screen and leaves it closed. Left alone, the app stays on the Portal until
+a later successful run removes it. If its APK is missing, the run carries on and says so;
+the checklist is never allowed to fail the setup.
 
 While a run is in progress the screen also expects to hear from the PC at least every
 fifteen seconds, whether that is a state update or the small beat the PC keeps going every
