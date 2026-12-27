@@ -7709,6 +7709,7 @@ function Write-AdbRecoveryHint { }
 function Resolve-Serial { }
 function Wait-PortalReady { param([int]$TimeoutSeconds = 120) return $true }
 function Disable-AppVerifier { }
+function Enable-BatteryExemption { param([string]$Package) $script:Log.Add("EXEMPT: $Package") }
 function Set-SetupScreenStep { param([int]$Phase, [string]$Key, [string]$State) }
 function Test-PackageInstalled { param([string]$Package) return $script:Installed.Contains($Package) }
 function Install-Apk { param([string]$Path, [string]$Package) $script:Log.Add("INSTALL: $Package") }
@@ -7767,6 +7768,18 @@ foreach ($line in $script:Log) { 'LOG: ' + $line }
                     self.assertNotIn(
                         "INSTALL: com.google.android.gms", result.stdout
                     )
+
+    def test_phase_2_exempts_google_play_services_from_battery_optimization(
+        self,
+    ) -> None:
+        # A sideloaded Play Services is shut down in the background unless the
+        # Portal exempts it, so Phase 2 has to ask for the exemption.
+        result = self.run_screen_powershell(
+            self.phase2_script(installed_gms="26.44.32")
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("RESULT: ok", result.stdout)
+        self.assertIn("EXEMPT: com.google.android.gms", result.stdout)
 
     def test_the_skip_message_follows_what_the_portal_already_holds(self) -> None:
         cases = (

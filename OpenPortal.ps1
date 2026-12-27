@@ -18,7 +18,9 @@
          (persist.adb.tcp.port=5555). Verified end to end: property set, adbd
          listening on 5555, and a working shell over `adb connect`.
       2  Install the latest Google Play Services supported on this hardware,
-         with the real GSF and Play Store it needs. No stub.
+         with the real GSF and Play Store it needs. No stub. Play Services is
+         then exempted from battery optimization, so Android does not shut it
+         down in the background.
       3  Use the exploit to grant the Google apps the signature|privileged
          permissions they need (MANAGE_USERS etc.).
       4  Disable Meta's FacebookAppVerifier so the Play Store can install apps
@@ -444,6 +446,10 @@ function Invoke-Phase2 {
         Install-Apk $gms "com.google.android.gms"
     }
     Set-SetupScreenStep -Phase 2 -Key "services" -State "done"
+
+    Set-SetupScreenStep -Phase 2 -Key "exempt" -State "active"
+    Enable-BatteryExemption "com.google.android.gms"
+    Set-SetupScreenStep -Phase 2 -Key "exempt" -State "done"
 
     Set-SetupScreenStep -Phase 2 -Key "store" -State "active"
     if (Test-PackageInstalled "com.android.vending") {
@@ -1259,6 +1265,7 @@ $ScreenText = @{
     2 = @{ Item = "Installing the Google stack"; Steps = @(
         @{ Key = "framework"; Text = "Install the Google framework"; Detail = "The framework and its account manager go in first." }
         @{ Key = "services";  Text = "Install Google Services";      Detail = "Google Services is the large one; this can take a few minutes." }
+        @{ Key = "exempt";    Text = "Keep Google Services alive";   Detail = "The Portal is told not to shut Google Services down in the background." }
         @{ Key = "store";     Text = "Install the Play Store";       Detail = "The store goes in as a bundle of parts." }
     ) }
     3 = @{ Item = "Fixing the app permissions"; Steps = @(
