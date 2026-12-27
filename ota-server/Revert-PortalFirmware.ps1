@@ -529,7 +529,7 @@ function Wait-PortalRestart {
 
 # Restart the Portal and wait for it to come back on a new boot. The only restart this
 # script makes is the checklist's own finish step, which the screen already shows as the
-# step that is running, so the count carries no reason line and keeps its short count.
+# step that is running, so the count carries no reason line.
 function Restart-Portal {
     $bootId = Get-PortalBootId
     if (-not $bootId) {

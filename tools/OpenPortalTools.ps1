@@ -436,6 +436,18 @@ function Test-PackageInstalled {
     return $false
 }
 
+# True when the installed version name is the same as, or newer than, the wanted one.
+# A name that cannot be read as a version counts as not older, so an unreadable pair
+# never becomes a reason to replace a package that is already there.
+function Test-VersionAtLeast {
+    param([string]$Have, [string]$Want)
+    try {
+        return ([version]$Have) -ge ([version]$Want)
+    } catch {
+        return $true
+    }
+}
+
 # Install a single APK (upgrade in place), then confirm the package exists.
 function Install-Apk {
     param([string]$Path, [string]$Package)
@@ -894,18 +906,34 @@ function Show-SetupScreen {
 # Counts the Portal down to a restart this script is about to make, so the screen
 # says why it is going dark. A restart that is one of the checklist's own steps needs
 # no reason: the screen already says what that step does. The countdown is not part of
-# the checklist itself.
+# the checklist itself. Every count carries a token, and the screen's own "Reboot now"
+# button logs that token back, so a press ends the count and the caller's restart
+# happens at once.
 function Show-SetupScreenCountdown {
-    param([string]$Reason = "", [int]$Seconds = 3)
+    param([string]$Reason = "", [int]$Seconds = 10)
     if (-not $script:SetupScreenLive) { return }
+    $token = [guid]::NewGuid().ToString("N")
     for ($n = $Seconds; $n -ge 1; $n--) {
         $text = "Rebooting in $n..."
         Write-Host $text
-        $extras = "--es countdown '$text'"
+        $extras = "--es countdown '$text' --es countdowntoken '$token'"
         if ($Reason) { $extras = "$extras --es countdownreason '$Reason'" }
         $null = Invoke-AdbQuiet shell "am start -n $($script:SetupScreenPackage)/.SetupActivity $extras"
         Start-Sleep -Seconds 1
+        if (Test-SetupScreenRebootNow $token) {
+            Write-Host "The Portal asked to restart now."
+            return
+        }
     }
+}
+
+# True when the Portal's screen asked for the restart to happen now. The app logs the
+# countdown's own token, so a press from an earlier count is never taken for this one.
+function Test-SetupScreenRebootNow {
+    param([string]$Token)
+    if (-not $Token) { return $false }
+    $log = (Invoke-AdbQuiet shell "logcat -d -s PortalSetupScreen:I").Output
+    return [bool]($log -match ("REBOOT_NOW token=" + [regex]::Escape($Token)))
 }
 
 # True when the Portal has a Wi-Fi address right now. The cached address is cleared first, so

@@ -5252,6 +5252,26 @@ class ScreenChecklistCliTest(unittest.TestCase):
     def commands(self, adb_run) -> list[list[str]]:
         return [entry.args[0] for entry in adb_run.call_args_list]
 
+    def countdown_command(
+        self, remaining: int, reason: str = "", token: str = "token"
+    ) -> list[str]:
+        command = (
+            f"{self.START} --es countdown 'Rebooting in {remaining}...' "
+            f"--es countdowntoken '{token}'"
+        )
+        if reason:
+            command = f"{command} --es countdownreason '{reason}'"
+        return ["shell", command]
+
+    def countdown_commands(
+        self, seconds: int, reason: str = "", token: str = "token"
+    ) -> list[list[str]]:
+        expected: list[list[str]] = []
+        for remaining in range(seconds, 0, -1):
+            expected.append(self.countdown_command(remaining, reason, token))
+            expected.append(["shell", "logcat", "-d", "-s", "PortalSetupScreen:I"])
+        return expected
+
     def needs_wifi_dialog_body(self) -> str:
         tools = ROOT.parent / "tools/OpenPortalTools.ps1"
         if not tools.is_file():
@@ -5580,23 +5600,21 @@ foreach ($command in $script:Commands) { 'CMD: ' + $command }
                     "adb_run",
                     return_value=subprocess.CompletedProcess([], 0, ""),
                 ) as adb_run,
+                mock.patch.object(
+                    provisioner, "screen_token", return_value="token"
+                ),
                 mock.patch("provision_portal.time.sleep") as sleep,
             ):
                 provisioner.reboot_device()
 
+            expected = self.countdown_commands(10) + [
+                ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                ["reboot"],
+                ["get-state"],
+            ]
+            self.assertEqual(self.commands(adb_run), expected)
             self.assertEqual(
-                self.commands(adb_run),
-                [
-                    ["shell", f"{self.START} --es countdown 'Rebooting in 3...'"],
-                    ["shell", f"{self.START} --es countdown 'Rebooting in 2...'"],
-                    ["shell", f"{self.START} --es countdown 'Rebooting in 1...'"],
-                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
-                    ["reboot"],
-                    ["get-state"],
-                ],
-            )
-            self.assertEqual(
-                [entry.args[0] for entry in sleep.call_args_list], [1, 1, 1]
+                [entry.args[0] for entry in sleep.call_args_list], [1] * 10
             )
 
     def test_the_countdown_carries_its_reason_and_the_given_seconds(self) -> None:
@@ -5608,41 +5626,77 @@ foreach ($command in $script:Commands) { 'CMD: ' + $command }
                     "adb_run",
                     return_value=subprocess.CompletedProcess([], 0, ""),
                 ) as adb_run,
+                mock.patch.object(
+                    provisioner, "screen_token", return_value="token"
+                ),
                 mock.patch("provision_portal.time.sleep") as sleep,
             ):
                 provisioner.reboot_device(reason="Loading the exploit", seconds=4)
 
-            self.assertEqual(
-                self.commands(adb_run),
-                [
-                    [
-                        "shell",
-                        f"{self.START} --es countdown 'Rebooting in 4...' "
-                        "--es countdownreason 'Loading the exploit'",
-                    ],
-                    [
-                        "shell",
-                        f"{self.START} --es countdown 'Rebooting in 3...' "
-                        "--es countdownreason 'Loading the exploit'",
-                    ],
-                    [
-                        "shell",
-                        f"{self.START} --es countdown 'Rebooting in 2...' "
-                        "--es countdownreason 'Loading the exploit'",
-                    ],
-                    [
-                        "shell",
-                        f"{self.START} --es countdown 'Rebooting in 1...' "
-                        "--es countdownreason 'Loading the exploit'",
-                    ],
-                    ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
-                    ["reboot"],
-                    ["get-state"],
-                ],
-            )
+            expected = self.countdown_commands(
+                4, reason="Loading the exploit"
+            ) + [
+                ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
+                ["reboot"],
+                ["get-state"],
+            ]
+            self.assertEqual(self.commands(adb_run), expected)
             self.assertEqual(
                 [entry.args[0] for entry in sleep.call_args_list], [1, 1, 1, 1]
             )
+
+    def test_a_reboot_now_press_ends_the_countdown_at_once(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = self.started(pathlib.Path(temporary))
+            reads = {"count": 0}
+
+            def adb_run(arguments, timeout=None, check=False):
+                if arguments[:3] == [
+                    "shell",
+                    "logcat",
+                    "-d",
+                ]:
+                    reads["count"] += 1
+                    # The screen asked on the second count, so only two are sent.
+                    if reads["count"] >= 2:
+                        return subprocess.CompletedProcess(
+                            arguments, 0, "REBOOT_NOW token=token\n"
+                        )
+                    return subprocess.CompletedProcess(arguments, 0, "")
+                return subprocess.CompletedProcess(arguments, 0, "")
+
+            with (
+                mock.patch.object(provisioner, "adb_run", side_effect=adb_run) as adb,
+                mock.patch.object(
+                    provisioner, "screen_token", return_value="token"
+                ),
+                mock.patch("provision_portal.time.sleep"),
+            ):
+                provisioner.reboot_device()
+
+            countdowns = [
+                command
+                for command in self.commands(adb)
+                if "countdown" in " ".join(command)
+            ]
+            self.assertEqual(len(countdowns), 2)
+            self.assertEqual(
+                countdowns[0],
+                [
+                    "shell",
+                    f"{self.START} --es countdown 'Rebooting in 10...' "
+                    "--es countdowntoken 'token'",
+                ],
+            )
+            self.assertEqual(
+                countdowns[1],
+                [
+                    "shell",
+                    f"{self.START} --es countdown 'Rebooting in 9...' "
+                    "--es countdowntoken 'token'",
+                ],
+            )
+            self.assertEqual(self.commands(adb).count(["reboot"]), 1)
 
     def test_without_the_flag_only_the_restart_is_sent(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -5932,6 +5986,9 @@ foreach ($command in $script:Commands) { 'CMD: ' + $command }
                     "wait_corepattern_helper",
                     return_value=(True, "ok"),
                 ),
+                mock.patch.object(
+                    provisioner, "screen_token", return_value="token"
+                ),
                 mock.patch("provision_portal.time.sleep"),
                 mock.patch.object(sys, "stdout", io.StringIO()),
             ):
@@ -5959,9 +6016,7 @@ foreach ($command in $script:Commands) { 'CMD: ' + $command }
                         "'Restarting to apply the changes' "
                         "--es substate 'active'",
                     ],
-                    ["shell", f"{self.START} --es countdown 'Rebooting in 3...'"],
-                    ["shell", f"{self.START} --es countdown 'Rebooting in 2...'"],
-                    ["shell", f"{self.START} --es countdown 'Rebooting in 1...'"],
+                    *self.countdown_commands(10),
                     ["shell", "cat", "/proc/sys/kernel/random/boot_id"],
                     ["reboot"],
                     ["get-state"],
@@ -6165,7 +6220,7 @@ foreach ($command in $script:Commands) { 'CMD: ' + $command }
                         if "countdown" in " ".join(command)
                     ]
                 ),
-                3,
+                10,
             )
 
     def test_a_run_that_owns_no_step_still_announces_its_restarts(self) -> None:
@@ -6190,6 +6245,9 @@ foreach ($command in $script:Commands) { 'CMD: ' + $command }
                     "wait_corepattern_helper",
                     return_value=(True, "ok"),
                 ),
+                mock.patch.object(
+                    provisioner, "screen_token", return_value="token"
+                ),
                 mock.patch("provision_portal.time.sleep"),
                 mock.patch.object(sys, "stdout", io.StringIO()),
             ):
@@ -6211,12 +6269,9 @@ foreach ($command in $script:Commands) { 'CMD: ' + $command }
                     if "countdown" in " ".join(command)
                 ],
                 [
-                    [
-                        "shell",
-                        f"{self.START} --es countdown "
-                        f"'Rebooting in {remaining}...' "
-                        "--es countdownreason 'Applying the changes'",
-                    ]
+                    self.countdown_command(
+                        remaining, reason="Applying the changes"
+                    )
                     for remaining in range(10, 0, -1)
                 ],
             )
@@ -6258,6 +6313,9 @@ foreach ($command in $script:Commands) { 'CMD: ' + $command }
                     "adb_run",
                     return_value=subprocess.CompletedProcess([], 0, ""),
                 ) as adb,
+                mock.patch.object(
+                    provisioner, "screen_token", return_value="token"
+                ),
                 mock.patch(
                     "provision_portal.subprocess.Popen",
                     side_effect=action_process,
@@ -6279,12 +6337,9 @@ foreach ($command in $script:Commands) { 'CMD: ' + $command }
             self.assertEqual(
                 countdowns,
                 [
-                    [
-                        "shell",
-                        f"{self.START} --es countdown "
-                        f"'Rebooting in {remaining}...' "
-                        "--es countdownreason 'Applying the changes'",
-                    ]
+                    self.countdown_command(
+                        remaining, reason="Applying the changes"
+                    )
                     for remaining in range(10, 0, -1)
                 ],
             )
@@ -6476,7 +6531,7 @@ foreach ($command in $script:Commands) { 'CMD: ' + $command }
                     [("Checking the changes stick", 10)],
                 )
 
-    def test_the_verification_restarts_keep_the_short_countdown_when_steps_are_owned(
+    def test_the_verification_restarts_use_the_same_countdown_when_steps_are_owned(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -6500,7 +6555,7 @@ foreach ($command in $script:Commands) { 'CMD: ' + $command }
             ):
                 provisioner.verify_across_two_reboots()
 
-            self.assertEqual(countdowns, [("", 3), ("", 3)])
+            self.assertEqual(countdowns, [("", 10), ("", 10)])
 
     def test_the_clean_boot_before_an_attempt_carries_its_reason_and_countdown(
         self,
@@ -6512,7 +6567,7 @@ foreach ($command in $script:Commands) { 'CMD: ' + $command }
                 10,
             ),
             ({"ota_prep": True}, "Loading the exploit", 10),
-            ({"permission_grants": True, "screen_steps": True}, "", 3),
+            ({"permission_grants": True, "screen_steps": True}, "", 10),
         )
         for options, expected_reason, expected_seconds in cases:
             with self.subTest(options=options):
@@ -6836,12 +6891,61 @@ foreach ($command in $script:Commands) { 'CMD: ' + $command }
         if not body:
             self.fail("the helper has no countdown function")
         countdown = body.group(1)
-        self.assertRegex(countdown, r"\[int\]\$Seconds = 3")
+        self.assertRegex(countdown, r"\[int\]\$Seconds = 10")
         self.assertRegex(
             countdown, r"for \(\$n = \$Seconds; \$n -ge 1; \$n--\)"
         )
         self.assertIn("--es countdown '", countdown)
         self.assertIn("--es countdownreason '", countdown)
+        # Every count carries a token, and the screen's Reboot now button logs it back.
+        self.assertIn("--es countdowntoken '", countdown)
+        self.assertIn("Test-SetupScreenRebootNow $token", countdown)
+
+    def test_the_helper_reads_the_screens_reboot_now_request_by_its_token(self) -> None:
+        tools = ROOT.parent / "tools/OpenPortalTools.ps1"
+        if not tools.is_file():
+            self.skipTest("the OpenPortal launcher files are not here")
+        body = re.search(
+            r"function Test-SetupScreenRebootNow \{(.*?)\n\}",
+            tools.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not body:
+            self.fail("the helper has no reboot-now check")
+        check = body.group(1)
+        self.assertIn("logcat -d -s PortalSetupScreen:I", check)
+        self.assertIn("REBOOT_NOW token=", check)
+
+    def test_the_helper_countdown_stops_when_the_screen_asks_to_restart_now(
+        self,
+    ) -> None:
+        script = self.screen_harness(
+            """
+$script:SetupScreenLive = $true
+$script:SetupScreenPackage = 'dev.portal.setupscreen'
+$script:Sent = New-Object System.Collections.Generic.List[string]
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $joined = $AdbArgs -join ' '
+    if ($joined -match 'logcat') {
+        if ($script:Sent.Count -ge 2) {
+            $token = [regex]::Match($script:Sent[0], "--es countdowntoken '([0-9a-f]+)'").Groups[1].Value
+            return [pscustomobject]@{ Output = "REBOOT_NOW token=$token"; Code = 0 }
+        }
+        return [pscustomobject]@{ Output = ''; Code = 0 }
+    }
+    $script:Sent.Add($joined)
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+function Start-Sleep { param([int]$Seconds) }
+Show-SetupScreenCountdown
+Write-Output ('COUNT: ' + $script:Sent.Count)
+"""
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        # The screen asked on the second count, so only two are sent.
+        self.assertIn("COUNT: 2", result.stdout)
 
     def test_the_failure_send_keeps_the_title_and_leaves_the_items_alone(
         self,
@@ -7528,6 +7632,141 @@ Write-Output ('SINGLE: ' + $single.Detail)
             complete.index("Stop-SetupScreenHeartbeat"),
             complete.index("uninstall"),
         )
+
+    def test_the_screen_offers_exit_and_reboot_now_buttons(self) -> None:
+        activity = (
+            ROOT / "setup-screen/src/dev/portal/setupscreen/SetupActivity.java"
+        )
+        if not activity.is_file():
+            self.fail("the setup screen has no activity")
+        text = activity.read_text(encoding="utf-8")
+        # The error banner carries an Exit button, wired to the handler that closes the
+        # screen for good.
+        self.assertIn('createActionButton("Exit"', text)
+        exit_wired = re.search(
+            r'(\w+) = createActionButton\("Exit"[^;]*;\s*\1\.setOnClickListener\(',
+            text,
+            re.S,
+        )
+        self.assertIsNotNone(
+            exit_wired, "the Exit button is not wired to a click handler"
+        )
+        exit_body = re.search(
+            r"private void exitApp\(\) \{(.*?)\n    \}", text, re.S
+        )
+        if not exit_body:
+            self.fail("the setup screen has no exit handler")
+        self.assertIn("setPcGone(this)", exit_body.group(1))
+        self.assertIn("finish()", exit_body.group(1))
+        # The countdown panel carries a Reboot now button, wired to the handler that
+        # logs the count's token.
+        self.assertIn('createActionButton("Reboot now"', text)
+        reboot_wired = re.search(
+            r'(\w+) = createActionButton\("Reboot now"[^;]*;\s*\1\.setOnClickListener\('
+            r'.*?"REBOOT_NOW token=" \+ countdownToken',
+            text,
+            re.S,
+        )
+        self.assertIsNotNone(
+            reboot_wired, "the Reboot now button is not wired to a click handler"
+        )
+        # The token extra the scripts send must match the one the app reads.
+        self.assertIn('EXTRA_COUNTDOWN_TOKEN = "countdowntoken"', text)
+
+    def test_the_launcher_can_stop_on_purpose_to_show_the_failure_screen(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("[switch]$SimulateFailure", text)
+        # The stop happens after the phase's first step is marked running, so the
+        # failure screen marks that step rather than showing a bare banner.
+        active = text.index("Start-SetupScreenPhase $ph.n")
+        stop = text.index("if ($SimulateFailure) {", active)
+        self.assertLess(active, stop)
+        self.assertIn("Show-SetupScreenFailure", text)
+
+    def phase2_script(self, *, installed_gms: str) -> str:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        body = re.search(
+            r"function Invoke-Phase2 \{(.*?)^\}",
+            path.read_text(encoding="utf-8"),
+            re.S | re.M,
+        )
+        if not body:
+            self.fail("the launcher has no phase 2")
+        harness = r"""
+$script:Log = New-Object System.Collections.Generic.List[string]
+$script:Installed = New-Object 'System.Collections.Generic.HashSet[string]'
+$script:GmsVersion = '__GMS__'
+
+function Write-Phase { param([string]$m) $script:Log.Add("PHASE: $m") }
+function Write-Ok { param([string]$m) $script:Log.Add("OK: $m") }
+function Write-Notice { param([string]$m) $script:Log.Add("NOTICE: $m") }
+function Write-AdbRecoveryHint { }
+function Resolve-Serial { }
+function Wait-PortalReady { param([int]$TimeoutSeconds = 120) return $true }
+function Disable-AppVerifier { }
+function Set-SetupScreenStep { param([int]$Phase, [string]$Key, [string]$State) }
+function Test-PackageInstalled { param([string]$Package) return $script:Installed.Contains($Package) }
+function Install-Apk { param([string]$Path, [string]$Package) $script:Log.Add("INSTALL: $Package") }
+function Invoke-Adb { param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs) return '' }
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    if (($AdbArgs -join ' ') -match 'dumpsys package com\.google\.android\.gms') {
+        return [pscustomobject]@{ Output = "versionName=$script:GmsVersion"; Code = 0 }
+    }
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+function Get-NewestGms { param([string]$Directory) return $null }
+function Get-NewestFile { param([string]$Directory, [string]$Filter) return $null }
+
+$GmsApk = Join-Path $PSScriptRoot 'com.google.android.gms_26.44.32.apk'
+$GsfApk = Join-Path $PSScriptRoot 'com.google.android.gsf_9.apk'
+$GsfLoginApk = Join-Path $PSScriptRoot 'com.google.android.gsf.login_7.1.2.apk'
+$VendingBundle = Join-Path $PSScriptRoot 'com.android.vending_53.apkm'
+foreach ($file in @($GmsApk, $GsfApk, $GsfLoginApk, $VendingBundle)) { Set-Content -LiteralPath $file -Value 'x' }
+foreach ($package in @('com.google.android.gsf','com.google.android.gsf.login','com.google.android.gms','com.android.vending')) { [void]$script:Installed.Add($package) }
+function Invoke-Phase2 {__PHASE2__
+}
+
+try { Invoke-Phase2; 'RESULT: ok' } catch { 'RESULT: threw ' + $_.Exception.Message }
+foreach ($line in $script:Log) { 'LOG: ' + $line }
+"""
+        return self.screen_harness(
+            harness.replace("__PHASE2__", body.group(1)).replace(
+                "__GMS__", installed_gms
+            )
+        )
+
+    def test_phase_2_never_downgrades_a_newer_google_play_services(self) -> None:
+        # Android refuses to install a package over a newer one, so a Portal whose
+        # Google Play Services has updated itself must be left alone.
+        cases = (
+            ("26.44.32", False),
+            ("26.45.10", False),
+            ("26.43.01", True),
+            ("", True),
+        )
+        for installed, expect_install in cases:
+            with self.subTest(installed=installed):
+                result = self.run_screen_powershell(
+                    self.phase2_script(installed_gms=installed)
+                )
+                self.assertEqual(
+                    result.returncode, 0, result.stdout + result.stderr
+                )
+                self.assertIn("RESULT: ok", result.stdout)
+                if expect_install:
+                    self.assertIn(
+                        "INSTALL: com.google.android.gms", result.stdout
+                    )
+                else:
+                    self.assertNotIn(
+                        "INSTALL: com.google.android.gms", result.stdout
+                    )
 
     def test_the_skip_message_follows_what_the_portal_already_holds(self) -> None:
         cases = (
