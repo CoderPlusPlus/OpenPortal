@@ -68,7 +68,9 @@ Installs Google Services Framework, the Google account manager, Google Play Serv
 Play Store. The files come from the stack folder next to the launcher, or from a folder the
 user names. The Play Store arrives as a bundle and goes in as several parts. Meta's app
 verifier is switched off first, because it refuses to install anything not signed by
-Facebook.
+Facebook. Play Services is then put on the Portal's battery-optimization whitelist: a
+sideloaded app is not exempt from Android's background limits the way a system app is, so
+without this Play Services shuts itself down in the background and the apps that use it fail.
 
 ### Phase 3 - the signature permissions
 
@@ -127,12 +129,13 @@ While the launcher works, the Portal's own screen shows a checklist: plain-Engli
 the chosen phases, ticked off as each one finishes, with a short line underneath while a step
 is running. A step the user declined is shown struck through rather than ticked. The checklist
 has one group per phase, and each group holds the phase's own item with its steps indented
-under it, so the screen says which part of the work is running: the three installs of phase 2,
-the two halves of the permission fix and of the Messenger patch, and the DNS guard's install,
-switch-on and check. The numbered groups are headed with the short numbered form: Phase 1 to
-Phase 5, and Phase 7 when that phase is chosen. The revert script heads its groups with its
-own labels, the wording it prints in its window, because its phases have no numbers. The
-guard's group leads the list, headed "Blocking Meta's updates first" rather than a number,
+under it, so the screen says which part of the work is running: the three installs and the
+battery step of phase 2, the two halves of the permission fix and of the Messenger patch, and
+the DNS guard's install, switch-on and check. The numbered groups are headed with the short
+numbered form: Phase 1 to Phase 5, and Phase 7 when that phase is chosen. The revert script
+heads its groups with its own labels, the wording it prints in its window, because its phases
+have no numbers. The guard's group leads the list, headed "Blocking Meta's updates first"
+rather than a number,
 because the guard is asked about and set up before any phase runs.
 It is the small app built from `portal-root-kiosk-satellite-main\setup-screen`.
 The launcher installs it after it finds the Portal and before the phases run, and removes it

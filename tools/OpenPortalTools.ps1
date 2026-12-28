@@ -511,6 +511,35 @@ function Disable-AppVerifier {
     }
 }
 
+# Play Services is a sideloaded app here, not a system app, so Android's background
+# limits apply to it and it stops itself when it cannot start a background service --
+# which makes the apps that use it fail. A package on the battery-optimization
+# whitelist is exempt from those limits, which is what keeps it running.
+function Test-BatteryExemption {
+    param([string]$Package)
+    $out = (Invoke-AdbQuiet shell "dumpsys deviceidle whitelist").Output
+    foreach ($line in ($out -split "`r?`n")) {
+        $fields = $line.Trim() -split ','
+        if ($fields.Count -ge 2 -and $fields[0] -like "user*" -and $fields[1] -eq $Package) { return $true }
+    }
+    return $false
+}
+
+# Puts a package on the battery-optimization whitelist and confirms it took.
+# Harmless to re-run: an already-exempt package is left as it is.
+function Enable-BatteryExemption {
+    param([string]$Package)
+    if (Test-BatteryExemption $Package) {
+        Write-Host "$Package is already exempt from battery optimization; skipping"
+        return
+    }
+    Write-Host "exempting $Package from battery optimization"
+    Invoke-Adb shell "dumpsys deviceidle whitelist +$Package" | Out-Null
+    if (-not (Test-BatteryExemption $Package)) {
+        throw "could not exempt $Package from battery optimization"
+    }
+}
+
 # What to do when the Portal is not reachable over ADB. The Portal does not keep
 # ADB on across reboots (Meta's ADB switch turns itself off at boot), so this is
 # common while the exploit is rebooting the device. $NextRun is the last line, so
