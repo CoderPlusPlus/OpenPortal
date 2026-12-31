@@ -71,6 +71,11 @@ verifier is switched off first, because it refuses to install anything not signe
 Facebook. Play Services is then put on the Portal's battery-optimization whitelist: a
 sideloaded app is not exempt from Android's background limits the way a system app is, so
 without this Play Services shuts itself down in the background and the apps that use it fail.
+The Play Store is then opened once, whether or not this run installed it, and the run goes
+back to the checklist. Android does not start an app nobody has opened, and Google Services
+writes the device ID the Play Protect registration asks for only the first time it runs, so
+that one opening is what makes the ID readable. The run carries on if the store will not open,
+or if Google Services does not start.
 
 ### Phase 3 - the signature permissions
 
@@ -123,15 +128,60 @@ has it. A Portal that still cannot resolve the update name after the guard is of
 rather than failed, because that name has other reasons for not resolving. Phase 7 never runs
 unless it is asked for by name.
 
+## Registering the Portal for Play Protect
+
+The Play Store refuses to install apps on a device Google has no record of, and says so with
+"this device isn't Play Protect certified". Google keeps a page where such a device is
+registered, and it wants the device's GSF ID, the number Google Services Framework reports to
+Google.
+
+That ID lives in Google Services Framework's own database, which cannot be read without root.
+The exploit's helper copies the database while it has root, and the launcher asks for that copy
+as part of the permission-grant run and the Messenger patch run, so when either of those runs
+does its work the copy rides along with it: no extra restart and no extra exploit attempt.
+Only the core-pattern route's helper can make that copy, so the launcher asks for it on that
+route alone; the older route cannot, and the box falls back to the page-only form. The copy is
+pulled back to the PC and read there by `tools\gsf_id.py` next to the launcher. Given a serial
+and the provisioner's path, the same `tools\gsf_id.py` runs the dump-only exploit, pulls the
+copy back, and prints the ID, which is what the by-hand command does.
+
+A run that put the Google stack on the Portal, or that did the permission fix or the Messenger
+patch, ends with a box in the script's window holding the page's address and the ID, and asks
+whether to open the page in the browser, so the ID is the only thing that has to be copied.
+The ID is shown in the hexadecimal form the page asks for, with the decimal form underneath
+it, because the page has taken both over the years. A value the database stores as a negative
+signed number is printed in its unsigned 64-bit form.
+
+A Portal provisioned by an earlier version has no copy, because both runs that carry one skip
+once their work is already done. When a run skips either of those runs and the device has no
+usable copy, the launcher asks whether to run a dump-only exploit to make one, while the
+Portal's setup screen is still up. A copy counts as usable only when it can be pulled and read
+as a GSF ID, so a corrupt copy, an unreadable one, one taken before Google Services wrote the
+ID, or one holding no valid ID does not stop the question being asked. Saying yes runs that
+exploit, which reboots the Portal, and the ID is read afterwards. Saying no leaves the copy
+unmade and prints the registration page and the command that reads the ID by hand. The question
+is asked at most once per run, and not at all when a usable copy exists or the route cannot
+make one. A run that never reaches either skip point but still has no ID, such as a run of just
+phase 2, asks the same question in the closing box. A closing box that still has no ID on the
+core-pattern route gives the registration page, tells the user to open the Play Store once if
+it has not been opened, gives the same by-hand command, and says that re-running OpenPortal
+offers the question again. On a route that cannot make the copy, the box gives the page and
+that store advice without the command or the re-run advice.
+
+Google Services writes that database only once it has run, so the ID is not there on a Portal
+whose Play Store has never been opened. Phase 2 opens the store once for that reason, whether
+or not it installed the store itself. A Portal that is factory reset is given a new ID, so it
+is read again after the reset.
+
 ## The setup screen
 
 While the launcher works, the Portal's own screen shows a checklist: plain-English steps for
 the chosen phases, ticked off as each one finishes, with a short line underneath while a step
 is running. A step the user declined is shown struck through rather than ticked. The checklist
 has one group per phase, and each group holds the phase's own item with its steps indented
-under it, so the screen says which part of the work is running: the three installs and the
-battery step of phase 2, the two halves of the permission fix and of the Messenger patch, and
-the DNS guard's install, switch-on and check. The numbered groups are headed with the short
+under it, so the screen says which part of the work is running: the three installs, the
+battery step and the one that starts Google Services in phase 2, the two halves of the
+permission fix and of the Messenger patch, and the DNS guard's install, switch-on and check. The numbered groups are headed with the short
 numbered form: Phase 1 to Phase 5, and Phase 7 when that phase is chosen. The revert script
 heads its groups with its own labels, the wording it prints in its window, because its phases
 have no numbers. The guard's group leads the list, headed "Blocking Meta's updates first"
@@ -221,8 +271,9 @@ the step that is running. It takes the screen away the same way when a run works
 The provisioner is the engine that runs the root exploit and carries out every device
 action: staging the payloads, the clean boot, arming, retries, reading the helper's markers,
 waiting across reboots, and checking the results. The launcher uses it for the exploit runs
-themselves and for three actions: the wireless ADB recovery channel, the permission grants,
-and the Messenger certificate patch.
+themselves and for four actions: the wireless ADB recovery channel, the permission grants,
+the Messenger certificate patch, and the copy of Google Services Framework's database that
+the Play Protect registration's ID is read from.
 
 The root mechanism is a plug-in inside the provisioner. The first-generation models use the
 corepattern route, and the rest use the older route. The project's own exploit replaced the

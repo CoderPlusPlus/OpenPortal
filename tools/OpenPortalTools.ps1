@@ -24,6 +24,24 @@ function Write-DoneBox([string]$Text, [int]$Width = 64) {
     Write-Host ""
 }
 
+# A padded ASCII box around several lines, for a block of instructions. The box is as
+# wide as its longest line plus its margin on each side.
+function Write-InfoBox {
+    param([string[]]$Lines, [int]$Margin = 2)
+    $width = 0
+    foreach ($line in $Lines) { if ($line.Length -gt $width) { $width = $line.Length } }
+    $width += $Margin * 2
+    $border = "+" + ("-" * $width) + "+"
+    Write-Host ""
+    Write-Host $border -ForegroundColor Green
+    foreach ($line in $Lines) {
+        $pad = " " * ($width - $Margin - $line.Length)
+        Write-Host ("|" + (" " * $Margin) + $line + $pad + "|") -ForegroundColor Green
+    }
+    Write-Host $border -ForegroundColor Green
+    Write-Host ""
+}
+
 # Prompt for a single Y/N keypress. Returns $true for Y and $false for N; any
 # other key prints $Invalid and asks again. Reads one keystroke (no Enter), or a
 # line when input is redirected (so a scripted/piped run can't hang).

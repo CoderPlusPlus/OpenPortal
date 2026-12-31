@@ -124,8 +124,22 @@ itself, so the rewrites are only needed for that first setup.
    Portal goes back to its normal screen; if a step fails, or you stop the run early, the
    Portal's screen shows what happened and offers an **Exit** button to close it, and a later
    successful run cleans it up too.
-6. When you see the box that says **"Done!  Your Portal has been opened!"**, the script is finished
-   and Play Store is installed and ready to use!
+6. When you see the box that says **"Done!  Your Portal has been opened!"**, Play Store is
+   installed and ready to use, and the script has one last box to show you.
+7. That last box holds the web page to register your Portal on and the Portal's ID.  Google
+   won't let the Play Store install apps on a Portal it has no record of, and that page is
+   where you add it.  The script asks whether to open the page in your browser; if you say
+   yes, all you have to do is paste the ID in.  The box gives the number in the two forms
+   Google's page has taken over the years, hexadecimal first and decimal under it, so try the
+   first and use the other if the page won't take it.  The step that reads the ID normally
+   rides along with a step that does other work; if that work was already done, the script
+   asks whether to run the exploit just to get the ID, which reboots the Portal.  Say no and
+   it tells you the registration page and the command that reads the ID by hand; that command
+   runs the exploit's copy step, pulls the copy back to this PC, and prints the ID.  If the
+   closing box still has no ID, it tells you to open the Play Store once on the Portal if you
+   haven't yet, and gives the same page and command; re-running OpenPortal offers the
+   question again.  A Portal on the other root route cannot make that copy, so its box gives
+   the page only.
    
 NOTE: While it runs, you'll see several reboots and may see things on the script like:
 
@@ -142,6 +156,10 @@ can post your results to a github issue and I can see what happened.
 Your portal now has the Google Play Store installed and holding the privileges it needs to 
 function normally.  Open the Play Store, log in, and enjoy all of the apps that Meta took 
 away.  I've personally tested Google Home, Photos, YouTube, YouTube Music, Spotify, and Netflix.
+
+If the Play Store says the device isn't Play Protect certified, that is Google simply having no
+record of the Portal.  The registration box the script ends with is where you fix it: register
+the Portal once with the ID from that box, and the Play Store will install apps normally.
 
 If you run into problems, please open an issue on GitHub and I'll do my best to help!
 
