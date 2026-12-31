@@ -183,6 +183,18 @@ COREPATTERN_PACKAGES_BACKUP_STAGE_REMOTE = "/data/local/tmp/portal-packages.bak.
 COREPATTERN_PACKAGES_STAGE_REMOTE = "/data/local/tmp/portal-packages.new"
 COREPATTERN_PROPERTY_STAGE_REMOTE = "/data/local/tmp/portal-properties.new"
 COREPATTERN_PACKAGES_DUMP_REMOTE = "/data/local/tmp/portal-packages.dump"
+# The Play Protect registration page wants the device's GSF ID, which Google
+# Services Framework keeps in its own database. The helper copies that database, and
+# its write-ahead log when it has one, so the host can read the ID out of the copy:
+# the log is what a database that has not checkpointed keeps its newest rows in, and
+# SQLite rebuilds the shared-memory index the log is read through. GSF writes the
+# database only once it has run, so the copy is skipped while it is not there.
+COREPATTERN_GSF_DB_DIRECTORY = "/data/data/com.google.android.gsf/databases"
+COREPATTERN_GSF_DB_REMOTE = "/data/local/tmp/portal-gsf-db"
+COREPATTERN_GSF_DB_FILES = (
+    ("gservices.db", COREPATTERN_GSF_DB_REMOTE),
+    ("gservices.db-wal", COREPATTERN_GSF_DB_REMOTE + "-wal"),
+)
 # This exact exploit line marks the stage 5 writes as landed, just before the child crash.
 COREPATTERN_ARMED_MARKER = "[+] stage 5: /sys/fs/selinux/enforce reads '0'"
 COREPATTERN_POLL_SECONDS = 3
@@ -209,7 +221,7 @@ COREPATTERN_UNPORTED_ACTIONS = (
     "restore_camera_light",
 )
 # Actions that exist only on the corepattern route; the GhostLock route cannot run them.
-GHOSTLOCK_UNSUPPORTED_ACTIONS = ("ota_prep",)
+GHOSTLOCK_UNSUPPORTED_ACTIONS = ("ota_prep", "gsf_id_dump")
 # Actions a permission-grants run's own pass confirms, so they alone do not
 # force the two-restart verification. A wireless ADB property the run installs
 # is verified separately.
@@ -218,6 +230,7 @@ GRANT_PASS_CONFIRMED_ACTIONS = frozenset(
         "permission_grants",
         "permission_grants_dump",
         "permission_grants_restore",
+        "gsf_id_dump",
         "ota_prep",
         "persistent_wireless_adb",
         "disable_adb_auth_timeout",
@@ -392,6 +405,7 @@ class PortalProvisioner:
         shizuku_apk: pathlib.Path | None = None,
         status_only: bool = False,
         dry_run: bool = False,
+        print_root_route: bool = False,
         backup_path: pathlib.Path | None = None,
         recover: bool = False,
         skip_build: bool = False,
@@ -410,6 +424,7 @@ class PortalProvisioner:
         permission_grant_remove_host_pastsigs: bool = False,
         permission_grants_dump: bool = False,
         permission_grants_restore: bool = False,
+        gsf_id_dump: bool = False,
         ota_prep: bool = False,
         screen_package: str | None = None,
         screen_steps: bool = False,
@@ -468,6 +483,7 @@ class PortalProvisioner:
         self.package_verifier_before_install_disabled: bool | None = None
         self.status_only = status_only
         self.dry_run = dry_run
+        self.print_root_route = print_root_route
         self.backup_path = backup_path
         self.recover = recover
         self.skip_build = skip_build
@@ -490,6 +506,7 @@ class PortalProvisioner:
         )
         self.permission_grants_dump = permission_grants_dump
         self.permission_grants_restore = permission_grants_restore
+        self.gsf_id_dump = gsf_id_dump
         self.ota_prep = ota_prep
         self.screen_package = screen_package
         self.screen_steps = screen_steps
@@ -691,8 +708,8 @@ class PortalProvisioner:
         """Return whether this run installs the persistent wireless ADB property.
 
         Every privileged run sets the channel up when it is missing, except a
-        permission-grants or ota-prep run, which installs it only when the user
-        asked for it by name.
+        permission-grants, gsf-id-dump or ota-prep run, which installs it only
+        when the user asked for it by name.
         """
         return bool(
             not self.adb_framework_only
@@ -700,7 +717,11 @@ class PortalProvisioner:
             and persistent_port != "5555"
             and (
                 self.persistent_wireless_adb
-                or (not self.permission_grants and not self.ota_prep)
+                or (
+                    not self.permission_grants
+                    and not self.ota_prep
+                    and not self.gsf_id_dump
+                )
             )
         )
 
@@ -719,14 +740,15 @@ class PortalProvisioner:
             or self.optimize_presence
             or self.presence_fps_cap is not None
             or self.permission_grants
+            or self.gsf_id_dump
         )
 
     def wireless_adb_bootstrap_split_requested(self) -> bool:
         """Return whether the wireless bootstrap runs as its own phase.
 
-        A permission-grants or ota-prep run carries the property in its own
-        helper pass, so it does not split the wireless bootstrap into a
-        separate phase.
+        A permission-grants, gsf-id-dump or ota-prep run carries the property
+        in its own helper pass, so it does not split the wireless bootstrap
+        into a separate phase.
         """
         return bool(
             self.persist_wireless_adb
@@ -736,17 +758,18 @@ class PortalProvisioner:
             and not self.adb_framework_only
             and not self.permission_grants
             and not self.ota_prep
+            and not self.gsf_id_dump
             and self.later_bootstrap_action_requested()
         )
 
     def grant_run_needs_reboot_verification(self) -> bool:
         """Return whether a requested action needs the two-restart verification.
 
-        The grant pass confirms the grant result, the update preparation and
-        the ADB auth timeout by itself. A wireless ADB property this run
-        installs still needs its restarts checked and recorded, and every
-        other action, including the ADB framework boot install, is confirmed
-        only by verify_across_two_reboots.
+        The run's own pass confirms the grant result, the update preparation,
+        the GSF database copy and the ADB auth timeout by itself. A wireless ADB
+        property this run installs still needs its restarts checked and recorded,
+        and every other action, including the ADB framework boot install, is
+        confirmed only by verify_across_two_reboots.
         """
         return bool(
             set(self.requested_actions()) - GRANT_PASS_CONFIRMED_ACTIONS
@@ -962,7 +985,7 @@ class PortalProvisioner:
         it was, so the script that started it can mark that step failed and put
         the reason on the screen.
         """
-        if self.status_only or self.dry_run:
+        if self.status_only or self.dry_run or self.print_root_route:
             # A read-only run never touched the checklist.
             return
         for name in SCREEN_STEPS:
@@ -983,10 +1006,7 @@ class PortalProvisioner:
             return 2
         if self.ota_prep:
             return 1
-        if (
-            self.permission_grants
-            and not self.grant_run_needs_reboot_verification()
-        ):
+        if not self.grant_run_needs_reboot_verification():
             return 2
         return 3
 
@@ -1356,6 +1376,7 @@ class PortalProvisioner:
             "permission_grants",
             "permission_grants_dump",
             "permission_grants_restore",
+            "gsf_id_dump",
             "ota_prep",
         ):
             if getattr(self, name):
@@ -2155,6 +2176,7 @@ class PortalProvisioner:
                 self.restore_camera_light,
                 self.permission_grants,
                 self.ota_prep,
+                self.gsf_id_dump,
                 self.system_theme_uid1000_action_requested(),
             )
         )
@@ -3949,6 +3971,7 @@ class PortalProvisioner:
             "permission_grants",
             "permission_grants_dump",
             "permission_grants_restore",
+            "gsf_id_dump",
             "ota_prep",
             "system_theme_control",
         }
@@ -5537,6 +5560,17 @@ class PortalProvisioner:
             lines.append(COREPATTERN_OTA_BROADCAST)
             lines.append("sleep 15")
             lines.append(COREPATTERN_OTA_BROADCAST)
+        if self.gsf_id_dump:
+            names.append("gsf_id_dump")
+            lines.append("previous_rc=$?")
+            for source, destination in COREPATTERN_GSF_DB_FILES:
+                lines.append(
+                    f"[ -f {COREPATTERN_GSF_DB_DIRECTORY}/{source} ] "
+                    f"&& cat {COREPATTERN_GSF_DB_DIRECTORY}/{source} "
+                    f"> {destination} || echo GSF_DB_NOT_COPIED name={source}"
+                )
+            lines.append("echo GSF_DB_DONE")
+            lines.append('(exit "$previous_rc")')
         return names, lines
 
     def corepattern_helper_script(
@@ -5567,6 +5601,8 @@ class PortalProvisioner:
         fresh = [COREPATTERN_HELPER_LOG_REMOTE, COREPATTERN_ARM_LOG_REMOTE]
         if self.permission_grants_dump:
             fresh.append(COREPATTERN_PACKAGES_DUMP_REMOTE)
+        if self.gsf_id_dump:
+            fresh.extend(destination for _, destination in COREPATTERN_GSF_DB_FILES)
         fresh.extend(
             (
                 COREPATTERN_PACKAGES_BACKUP_STAGE_REMOTE,
@@ -7743,6 +7779,14 @@ class PortalProvisioner:
         )
 
     def provision(self) -> None:
+        if self.print_root_route:
+            self.connect(wait_seconds=5)
+            self.verify_target(require_supported=False)
+            route = self.target.root_route if self.target else "unsupported"
+            print(f"ROOT_ROUTE={route}")
+            if self.backup_path:
+                self.create_backup_bundle(self.backup_path)
+            return
         self.connect(wait_seconds=600)
         resumed_pending = False
         if self.status_only:
@@ -8413,6 +8457,7 @@ class PortalProvisioner:
 
         privileged_action = (
             self.permission_grants
+            or self.gsf_id_dump
             or self.ota_prep
             or self.persist_wireless_adb
             or self.adb_framework_boot_install_requested()
@@ -8697,14 +8742,6 @@ class PortalProvisioner:
                                 "note=packages.xml replaced",
                                 flush=True,
                             )
-                    if not self.ota_prep:
-                        if self.grant_run_needs_reboot_verification():
-                            self.verify_across_two_reboots(
-                                first_boot=post_attempt_boot
-                            )
-                        else:
-                            self.write_state("complete")
-                        return
                 if self.ota_prep:
                     # The flips and the update check are done in this boot, and
                     # the update reboots the device on its own when ready.
@@ -8716,7 +8753,10 @@ class PortalProvisioner:
                         flush=True,
                     )
                     return
-                self.verify_across_two_reboots(first_boot=post_attempt_boot)
+                if self.grant_run_needs_reboot_verification():
+                    self.verify_across_two_reboots(first_boot=post_attempt_boot)
+                else:
+                    self.write_state("complete")
                 return
         finally:
             if self.exploit_users_created:
@@ -9235,6 +9275,16 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     parser.add_argument(
+        "--gsf-id-dump",
+        action="store_true",
+        help=(
+            "corepattern route only: copy Google Services Framework's database "
+            "off the device while the helper has root, so the host can read the "
+            "device's GSF ID, the number Google's Play Protect registration page "
+            "wants; the copy is skipped while the database is not there yet"
+        ),
+    )
+    parser.add_argument(
         "--ota-prep",
         action="store_true",
         help=(
@@ -9324,6 +9374,14 @@ def parse_args() -> argparse.Namespace:
         "--recover",
         action="store_true",
         help="clean stale staging and resume actions from a pending state manifest",
+    )
+    mode_group.add_argument(
+        "--print-root-route",
+        action="store_true",
+        help=(
+            "print the device's root route and exit, so a caller can tell "
+            "which actions the device supports without changing it"
+        ),
     )
     parser.add_argument(
         "--backup",
@@ -9467,6 +9525,7 @@ def parse_args() -> argparse.Namespace:
             args.restore_camera_light,
             args.system_theme_control is not None,
             args.permission_grants,
+            args.gsf_id_dump,
             args.ota_prep,
         )
     )
@@ -9484,12 +9543,18 @@ def parse_args() -> argparse.Namespace:
         parser.error("--recover cannot be combined with --backup")
     if args.status and selected:
         parser.error("--status cannot be combined with provisioning actions")
+    if args.print_root_route and selected:
+        parser.error(
+            "--print-root-route cannot be combined with provisioning actions"
+        )
     args.backup_only = (
         args.backup is not None
         and not selected
-        and not any((args.status, args.dry_run, args.recover))
+        and not any((args.status, args.dry_run, args.recover, args.print_root_route))
     )
-    if not selected and not any((args.status, args.dry_run, args.recover, args.backup)):
+    if not selected and not any(
+        (args.status, args.dry_run, args.recover, args.backup, args.print_root_route)
+    ):
         args.audio = True
     return args
 
@@ -9541,11 +9606,13 @@ def main() -> int:
         ),
         permission_grants_dump=args.permission_grants_dump,
         permission_grants_restore=args.permission_grants_restore,
+        gsf_id_dump=args.gsf_id_dump,
         ota_prep=args.ota_prep,
         system_theme_control=args.system_theme_control,
         shizuku_apk=args.shizuku_apk,
         status_only=args.status or args.backup_only,
         dry_run=args.dry_run,
+        print_root_route=args.print_root_route,
         backup_path=args.backup,
         recover=args.recover,
         skip_build=args.skip_build,

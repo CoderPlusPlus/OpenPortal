@@ -135,6 +135,18 @@ $script:PythonExe = "python"
 
 $script:DepsDir = Join-Path $PSScriptRoot "deps"
 
+# Where the exploit's helper puts its copy of Google Services Framework's database.
+# The provisioner writes it there; its name is COREPATTERN_GSF_DB_REMOTE.
+$script:GsfDbRemote = "/data/local/tmp/portal-gsf-db"
+
+# The device's root route, asked of the provisioner once and remembered, and whether
+# this run has already asked the user about making the ID copy.
+$script:PortalRootRoute = $null
+$script:GsfIdCopyAsked = $false
+
+# Where a device is registered so the Play Store will install apps on it.
+$script:PlayProtectUrl = "https://www.google.com/android/uncertified"
+
 
 function Assert-RebuildToolchain {
     $sdk = Get-AndroidSdkRoot
@@ -280,6 +292,41 @@ function Get-NewestGms {
         }
     }
     return $best
+}
+
+
+# Google Services Framework writes the database that holds the device's GSF ID only
+# once Google Services has run, and Android does not start an app nobody has opened.
+# Opening the Play Store once clears that, so Google Services starts and writes the
+# database the exploit's copy of it reads. Best effort: a Play Store that will not
+# open, or Google Services that does not start, is reported and the run carries on.
+function Start-PortalGoogleApps {
+    param([int]$TimeoutSeconds = 60)
+    Write-Host "Opening the Play Store once so Google Services starts and writes its device ID."
+    $r = Invoke-AdbQuiet shell "monkey -p com.android.vending -c android.intent.category.LAUNCHER 1"
+    $opened = $r.Code -eq 0 -and $r.Output -notmatch "(?i)(no activities found|aborted)"
+    $started = $false
+    if ($opened) {
+        # The gservices process is the proof it ran: it starts to serve the provider that
+        # keeps the database, so its arrival means the database is there. The gapps
+        # process can already be running before the database exists, so it proves nothing.
+        # An adb error can name the device with digits, so only a list of process IDs counts.
+        $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+        while ($true) {
+            $pids = Invoke-AdbQuiet shell "pidof com.google.process.gservices"
+            $pidsText = "$($pids.Output)".Trim()
+            if ($pids.Code -eq 0 -and $pidsText -match '^\d+(\s+\d+)*$') { $started = $true; break }
+            if ((Get-Date) -ge $deadline) { break }
+            Start-Sleep -Seconds 3
+        }
+    }
+    $null = Invoke-AdbQuiet shell input keyevent KEYCODE_HOME
+    Show-SetupScreen
+    if (-not $opened) {
+        Write-Notice "The Play Store did not open, so the Portal's ID may not be readable yet."
+    } elseif (-not $started) {
+        Write-Notice "Google Services did not start, so the Portal's ID may not be readable yet."
+    }
 }
 
 
@@ -476,6 +523,16 @@ function Invoke-Phase2 {
     $ver = (Invoke-AdbQuiet shell dumpsys package com.google.android.gms).Output
     if ($ver -match "versionName=([^\s]+)") { Write-Host "GMS versionName=$($Matches[1])" }
     Write-Ok "Phase 2 verified: real Google stack installed (no stub)."
+
+    # An app stays in Android's stopped state until it is opened, and a stopped app
+    # never starts itself, so the Play Store is opened once here. That is what starts
+    # Google Services and makes it write the database the Portal's ID comes from, which
+    # phase 3's exploit run copies. A Portal upgraded from an earlier version can already
+    # hold the store without ever having opened it, so this runs whether or not this run
+    # installed the store.
+    Set-SetupScreenStep -Phase 2 -Key "wake" -State "active"
+    Start-PortalGoogleApps
+    Set-SetupScreenStep -Phase 2 -Key "wake" -State "done"
 }
 
 
@@ -485,12 +542,6 @@ function Invoke-Phase2 {
 function Invoke-Phase3 {
     Write-Phase "Phase 3 - grant the Google apps their signature|privileged permissions"
     Resolve-Serial
-
-    $fwsigs = (Invoke-AdbQuiet shell "dumpsys package android | grep -i 'past signatures'").Output
-    if ($fwsigs -match "past signatures:\[.*flags: 4") {
-        Write-Ok "Framework already has a PERMISSION-capable past signature; skipping Phase 3."
-        return
-    }
 
     $provisioner = Join-Path $ToolRoot "tools\provision_portal.py"
     if (-not (Test-Path $provisioner)) { throw "Provisioner not found: $provisioner" }
@@ -509,6 +560,15 @@ function Invoke-Phase3 {
         Write-Notice "TCP 5555 recovery channel is NOT working; a boot loop would need a factory reset."
     }
 
+    $fwsigs = (Invoke-AdbQuiet shell "dumpsys package android | grep -i 'past signatures'").Output
+    if ($fwsigs -match "past signatures:\[.*flags: 4") {
+        Write-Ok "Framework already has a PERMISSION-capable past signature; skipping Phase 3."
+        # The permission fix is one of the runs that copies Google Services Framework's
+        # database; offer to make the copy on its own when it is skipped.
+        if ((Ask-PortalGsfIdCopy) -eq $false) { Show-PortalGsfIdByHand }
+        return
+    }
+
     $logDir = $script:LogDir
     Write-Host "Grant cert of: $GrantPackages"
     Write-Notice "This injects Google's cert as a PERMISSION-capable past signature of the framework, then reboots."
@@ -517,6 +577,9 @@ function Invoke-Phase3 {
     $pyArgs = @($provisioner, "--serial", $script:Serial, "--permission-grants",
                 "--permission-grant-packages", $GrantPackages,
                 "--attempts", $Attempts, "--log-dir", $logDir)
+    # Only the core-pattern route's helper can copy Google Services Framework's
+    # database; the other route refuses the action, so it is asked for only there.
+    if ((Get-PortalRootRoute) -eq "corepattern") { $pyArgs += "--gsf-id-dump" }
     $pyArgs += "--skip-build"
     # This run restarts the Portal too: the provisioner counts it down and puts the
     # checklist back after each restart. Phase 1 owns the five root-work steps, so
@@ -731,6 +794,9 @@ function Set-PresenceMessengerTrust {
                 "--permission-grant-packages", "com.facebook.alohaservices.presence",
                 "--permission-grant-cert", "$($hostCert.Hex),$ClientCertHex",
                 "--attempts", $Attempts, "--log-dir", $logDir)
+    # Only the core-pattern route's helper can copy Google Services Framework's
+    # database; the other route refuses the action, so it is asked for only there.
+    if ((Get-PortalRootRoute) -eq "corepattern") { $pyArgs += "--gsf-id-dump" }
     $pyArgs += "--skip-build"
     # This patch restarts the Portal as well, so the provisioner counts it down and
     # puts the checklist back after each restart; the five root-work steps stay with
@@ -773,6 +839,9 @@ function Invoke-Phase5 {
     $presenceSigs = (Invoke-AdbQuiet shell "dumpsys package com.facebook.alohaservices.presence | grep -i 'past signatures'").Output
     if ($presenceSigs -match [regex]::Escape($knownHash)) {
         Write-Ok "presence already trusts the Messenger cert; skipping the injection."
+        # The Messenger patch is the other run that copies Google Services Framework's
+        # database; offer to make the copy on its own when it is skipped.
+        if ((Ask-PortalGsfIdCopy) -eq $false) { Show-PortalGsfIdByHand }
     } else {
         $null = Set-PresenceMessengerTrust -ClientCertHex $script:MessengerCertHex
     }
@@ -1233,6 +1302,249 @@ function Invoke-Phase7 {
 }
 
 
+# ---------------------------------------------------------------------------
+# The Play Protect registration details
+# ---------------------------------------------------------------------------
+# True when the copy on the Portal can actually be pulled and read as a GSF ID. A
+# non-empty copy can still be corrupt, made before Google Services wrote the ID, or
+# unreadable, so its size alone does not make it usable.
+function Test-PortalGsfIdCopy {
+    return [bool](Get-PortalGsfId)
+}
+
+# The device's root route, asked of the provisioner, so the launcher can tell which
+# actions the device supports: only the core-pattern route can copy Google Services
+# Framework's database. Asked once and remembered.
+function Get-PortalRootRoute {
+    if ($script:PortalRootRoute) { return $script:PortalRootRoute }
+    $provisioner = Join-Path $ToolRoot "tools\provision_portal.py"
+    if (-not (Test-Path $provisioner)) { return $null }
+    if (-not $script:PythonExe -or -not (Test-Path -LiteralPath $script:PythonExe)) {
+        $script:PythonExe = Get-PythonPath
+    }
+    if (-not $script:PythonExe -or -not (Test-Path -LiteralPath $script:PythonExe)) {
+        return $null
+    }
+    $logDir = $script:LogDir
+    if (-not $logDir) {
+        if ($LogRoot) { $logDir = Join-Path $LogRoot "root-route" }
+        else { $logDir = Join-Path $env:TEMP "portal-root-route" }
+        New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    }
+    $routeArgs = @($provisioner, "--serial", $script:Serial, "--print-root-route", "--log-dir", $logDir)
+    # The provisioner writes its banner to stderr; under $ErrorActionPreference=Stop
+    # that would throw before the route line is read.
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = @(& $script:PythonExe @routeArgs 2>&1 |
+            ForEach-Object { "$_" })
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    $line = $out | Where-Object { $_ -match '^ROOT_ROUTE=(\S+)' } | Select-Object -First 1
+    if ($line) { $script:PortalRootRoute = $Matches[1] }
+    return $script:PortalRootRoute
+}
+
+# The command that reads the ID by hand, printed when no copy is made. It runs the
+# provisioner's dump-only run, pulls the copy back, and prints both forms of the ID.
+function Get-PortalGsfIdCommand {
+    $python = $script:PythonExe
+    if (-not $python -or $python -eq "python" -or -not (Test-Path -LiteralPath $python)) {
+        if (Get-Command Get-PythonPath -ErrorAction SilentlyContinue) {
+            $resolved = Get-PythonPath
+            if ($resolved) { $python = $resolved }
+        }
+    }
+    if (-not $python) { $python = "python" }
+    $provisioner = Join-Path $ToolRoot "tools\provision_portal.py"
+    try { $provisioner = [IO.Path]::GetFullPath($provisioner) } catch { }
+    $reader = Join-Path $PSScriptRoot "tools\gsf_id.py"
+    $serial = if ($script:Serial) { $script:Serial } else { "<the Portal's serial>" }
+    $command = "`"$python`" `"$reader`" --serial `"$serial`" --provisioner `"$provisioner`""
+    if (Get-Command Get-AdbPath -ErrorAction SilentlyContinue) {
+        $adbPath = Get-AdbPath
+        if ($adbPath) { $command += " --adb `"$adbPath`"" }
+    }
+    return $command
+}
+
+# Ask before making the ID copy. A Portal provisioned before the launcher asked for
+# the copy has none: the runs that make it (the permission fix and the Messenger
+# patch) skip once their work is already done. The question is asked at most once per
+# run, and only when the device has no copy yet and its route is known to make one.
+# Returns $true when the user chose to run the exploit, $false when they declined, and
+# $null when it was not asked (already asked, a copy exists, or the route is not
+# confirmed to be the core-pattern route).
+function Ask-PortalGsfIdCopy {
+    param([switch]$ScreenRemoved)
+    if ($script:GsfIdCopyAsked) { return $null }
+    if (Test-PortalGsfIdCopy) { return $null }
+    if ((Get-PortalRootRoute) -ne "corepattern") { return $null }
+    $script:GsfIdCopyAsked = $true
+    $question = (
+        "You will need to register the device with Google in order for the Play " +
+        "Store to continue to work long term.  The step that copies the ID needed " +
+        "for this was skipped, either because you chose to skip it or because the " +
+        "work it does was already completed in a previous run.  We can run the " +
+        "process to extract the ID now, if you'd like.  The device will need to run " +
+        "the exploit, which reboots it (possibly more than once); the ID will be " +
+        "provided afterwards.  If you don't want to do this now, you can re-run " +
+        "OpenPortal at any time to get the ID.  Would you like to run the exploit " +
+        "to get the ID now? [Y] [N]"
+    )
+    if (-not (Read-YesNo `
+        -Prompt $question `
+        -Invalid "Invalid key, please type [Y] to run the exploit and get the ID now or [N] to skip it.")) {
+        return $false
+    }
+    $provisioner = Join-Path $ToolRoot "tools\provision_portal.py"
+    if (-not (Test-Path $provisioner)) {
+        Write-Notice "The provisioner is not here, so the ID cannot be read now."
+        return $true
+    }
+    if (-not $script:PythonExe -or -not (Test-Path -LiteralPath $script:PythonExe)) {
+        $script:PythonExe = Get-PythonPath
+    }
+    Write-Notice "Running the exploit to copy Google Services Framework's database for the Portal's ID."
+    $logRoot = if ($LogRoot) { $LogRoot } else { $env:TEMP }
+    $logDir = Join-Path $logRoot ("gsf-id-" + (Get-Date -Format "yyyyMMdd-HHmmss"))
+    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    $pyArgs = @($provisioner, "--serial", $script:Serial, "--gsf-id-dump",
+                "--attempts", $Attempts, "--log-dir", $logDir)
+    $pyArgs += "--skip-build"
+    if ($script:SetupScreenLive -and -not $ScreenRemoved) {
+        $pyArgs += @("--screen-package", $script:SetupScreenPackage)
+    }
+    $r = $null
+    try { $r = Invoke-Provisioner -PyArgs $pyArgs -LogDir $logDir } catch { }
+    if (-not $r -or $r.Code -ne 0) {
+        Write-Notice "The run to copy the Portal's ID did not finish, so the ID is not available yet."
+        Write-Notice "Its output is in $logDir\provisioner.log."
+    } elseif (-not (Test-PortalGsfIdCopy)) {
+        Write-Notice "The run finished, but the Portal's ID was not there to copy yet."
+    }
+    return $true
+}
+
+# The registration page and the command that reads the ID by hand, for a user who
+# declined the copy at a skip point.
+function Show-PortalGsfIdByHand {
+    Write-Notice "Register the Portal at $($script:PlayProtectUrl)."
+    Write-Notice "To read the ID by hand later, run:"
+    Write-Host "  $(Get-PortalGsfIdCommand)"
+}
+
+# The page wants the device's GSF ID, which Google Services Framework keeps in its own
+# database. The exploit's helper copies that database while it has root; this pulls the
+# copy back and reads the ID out of it, in the hexadecimal form the page asks for and
+# the decimal form the database holds. All of it is best effort: the closing box still
+# shows the page when no ID could be read.
+function Get-PortalGsfId {
+    $dir = Join-Path $env:TEMP "portal-gsf-db"
+    Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    # A database that keeps a write-ahead log holds its newest rows in the log, so the
+    # log comes back too and is read under the name SQLite looks for beside the database.
+    foreach ($suffix in @("", "-wal")) {
+        $local = Join-Path $dir ("gservices.db" + $suffix)
+        $r = Invoke-AdbQuiet pull "$($script:GsfDbRemote)$suffix" $local
+        if ($r.Code -ne 0 -or -not (Test-Path -LiteralPath $local)) {
+            Remove-Item -LiteralPath $local -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $database = Join-Path $dir "gservices.db"
+    if (-not (Test-Path -LiteralPath $database)) { return $null }
+
+    $reader = Join-Path $PSScriptRoot "tools\gsf_id.py"
+    if (-not (Test-Path -LiteralPath $reader)) { return $null }
+    # This runs after the run's own phases, so it must not fetch or install
+    # anything: a run whose phases never needed Python has none to call. Use one
+    # that is already here; without one the ID is not read here.
+    if (-not $script:PythonExe -or -not (Test-Path -LiteralPath $script:PythonExe)) {
+        $script:PythonExe = Get-PythonPath
+    }
+    if (-not $script:PythonExe -or -not (Test-Path -LiteralPath $script:PythonExe)) {
+        return $null
+    }
+    # Python writes to stderr when the copy cannot be read; under
+    # $ErrorActionPreference=Stop that would throw before the output is read.
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $out = @(& $script:PythonExe $reader (Join-Path $dir "gservices.db") 2>&1 |
+            ForEach-Object { "$_" })
+    } finally {
+        $ErrorActionPreference = $prev
+    }
+    $hex = $out | Where-Object { $_ -match '^hex=([0-9a-f]+)$' } |
+        ForEach-Object { $Matches[1] } | Select-Object -First 1
+    $decimal = $out | Where-Object { $_ -match '^decimal=(\d+)$' } |
+        ForEach-Object { $Matches[1] } | Select-Object -First 1
+    if (-not $hex -or -not $decimal) { return $null }
+    return [pscustomobject]@{ Hex = $hex; Decimal = $decimal }
+}
+
+# The closing box: the page a Portal is registered on and the ID to paste there, with
+# the offer to open the page so only the ID has to be copied. A run that never reached
+# a copy point asks about making one here; a run that still has no ID says how to read
+# it by hand.
+function Show-PlayProtectRegistration {
+    $id = Get-PortalGsfId
+    if (-not $id) {
+        $null = Ask-PortalGsfIdCopy -ScreenRemoved
+        $id = Get-PortalGsfId
+    }
+    $lines = New-Object System.Collections.Generic.List[string]
+    $null = $lines.Add("Make your Portal Play Protect certified")
+    $null = $lines.Add("")
+    $null = $lines.Add("Open this page in a browser:")
+    $null = $lines.Add("  $($script:PlayProtectUrl)")
+    $null = $lines.Add("")
+    $null = $lines.Add("Sign in with the same Google account you use on the Portal.")
+    if ($id) {
+        $null = $lines.Add("Paste this ID and press Register:")
+        $null = $lines.Add("")
+        $null = $lines.Add("  $($id.Hex)")
+        $null = $lines.Add("")
+        $null = $lines.Add("If the page will not take that, it wants the same")
+        $null = $lines.Add("number in decimal:")
+        $null = $lines.Add("")
+        $null = $lines.Add("  $($id.Decimal)")
+        $null = $lines.Add("")
+        $null = $lines.Add("Then open the Play Store on the Portal again; certification")
+        $null = $lines.Add("can take a few minutes to show up.")
+    } else {
+        $null = $lines.Add("This run could not read the Portal's ID. Register the")
+        $null = $lines.Add("Portal at $($script:PlayProtectUrl).")
+        $null = $lines.Add("")
+        $null = $lines.Add("If you have not opened the Play Store on the Portal yet,")
+        $null = $lines.Add("open it once so Google Services writes the ID.")
+        $null = $lines.Add("")
+        $route = Get-PortalRootRoute
+        if ($route -and $route -ne "corepattern") {
+            $null = $lines.Add("This Portal's root route cannot copy the ID by itself,")
+            $null = $lines.Add("so the ID has to be read on the Portal.")
+        } else {
+            $null = $lines.Add("Read the ID by hand with:")
+            $null = $lines.Add("")
+            $null = $lines.Add("  $(Get-PortalGsfIdCommand)")
+            $null = $lines.Add("")
+            $null = $lines.Add("Re-run OpenPortal and answer [Y] to the question to")
+            $null = $lines.Add("try again.")
+        }
+    }
+    Write-InfoBox $lines.ToArray()
+
+    if (Read-YesNo `
+        -Prompt "Open the registration page in your browser now?  Type [Y] to open it or [N] to skip." `
+        -Invalid "Invalid key, please type [Y] to open the registration page or [N] to skip.") {
+        Start-Process $script:PlayProtectUrl
+    }
+}
+
+
 # ------------------------------- run ---------------------------------------
 if (-not (Confirm-RiskWarning)) {
     Write-Host "`nExiting at your request. Nothing was changed." -ForegroundColor Yellow
@@ -1267,6 +1579,7 @@ $ScreenText = @{
         @{ Key = "services";  Text = "Install Google Services";      Detail = "Google Services is the large one; this can take a few minutes." }
         @{ Key = "exempt";    Text = "Keep Google Services alive";   Detail = "The Portal is told not to shut Google Services down in the background." }
         @{ Key = "store";     Text = "Install the Play Store";       Detail = "The store goes in as a bundle of parts." }
+        @{ Key = "wake";      Text = "Start Google Services";        Detail = "The Play Store opens once, so Google Services starts." }
     ) }
     3 = @{ Item = "Fixing the app permissions"; Steps = @(
         @{ Key = "grant"; Text = "Apply the permission fix";    Detail = "This uses the exploit and restarts the Portal." }
@@ -1394,4 +1707,10 @@ if (@($DefaultPhases | Where-Object { $ran -notcontains $_ }).Count -eq 0) {
     }
 } else {
     Write-Host "`nStopped after phase(s) $($ran -join ','). Re-run with -Phases $($DefaultPhases -join ',') for the full setup." -ForegroundColor Green
+}
+
+# Runs that install the Google stack or do the work whose exploit run can copy the ID
+# end with the registration details, including a run that only did one of them.
+if (@($ran | Where-Object { @(2, 3, 5) -contains $_ }).Count -gt 0) {
+    Show-PlayProtectRegistration
 }

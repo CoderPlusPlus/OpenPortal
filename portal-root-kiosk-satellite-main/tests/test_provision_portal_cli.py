@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -2836,6 +2837,71 @@ class CorepatternRouteCliTest(unittest.TestCase):
             ):
                 ghostlock.ensure_route_actions_supported()
 
+    def test_gsf_id_dump_flag_parses_and_requests_the_action(self) -> None:
+        with mock.patch.object(
+            sys,
+            "argv",
+            ["provision_portal.py", "--gsf-id-dump"],
+        ):
+            arguments = parse_args()
+
+        self.assertTrue(arguments.gsf_id_dump)
+        self.assertFalse(arguments.permission_grants)
+        self.assertFalse(arguments.audio)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                gsf_id_dump=True,
+            )
+            self.assertEqual(
+                provisioner.requested_actions(), {"gsf_id_dump": True}
+            )
+            self.assertTrue(provisioner.privileged_requested())
+            self.assertTrue(provisioner.later_bootstrap_action_requested())
+
+    def test_gsf_id_dump_is_rejected_alongside_a_read_only_or_recover_mode(
+        self,
+    ) -> None:
+        for mode in ("--recover", "--status"):
+            with self.subTest(mode=mode):
+                with mock.patch.object(
+                    sys,
+                    "argv",
+                    ["provision_portal.py", mode, "--gsf-id-dump"],
+                ):
+                    with self.assertRaises(SystemExit):
+                        parse_args()
+
+    def test_gsf_id_dump_is_refused_on_the_ghostlock_route(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            corepattern = PortalProvisioner(
+                "192.0.2.1:5555", 1, directory, gsf_id_dump=True
+            )
+            corepattern.target = self.aloha_target()
+            self.assertEqual(corepattern.ghostlock_unsupported_actions(), [])
+            corepattern.ensure_route_actions_supported()
+
+            ghostlock = PortalProvisioner(
+                "192.0.2.1:5555", 1, directory, gsf_id_dump=True
+            )
+            ghostlock.target = next(
+                target
+                for target in TARGETS
+                if target.key == "portal-go-terry-5051355900018050"
+            )
+            self.assertEqual(
+                ghostlock.ghostlock_unsupported_actions(), ["gsf_id_dump"]
+            )
+            with self.assertRaisesRegex(
+                ProvisionError,
+                "not supported on the GhostLock root route: gsf_id_dump",
+            ):
+                ghostlock.ensure_route_actions_supported()
+
     def test_recover_resumes_a_pending_ota_prep_state(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             provisioner = PortalProvisioner(
@@ -2860,6 +2926,32 @@ class CorepatternRouteCliTest(unittest.TestCase):
             ):
                 self.assertTrue(provisioner.recover_actions())
             self.assertTrue(provisioner.ota_prep)
+            self.assertEqual(adb_run.call_count, 1)
+
+    def test_recover_resumes_a_pending_gsf_id_dump_state(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, pathlib.Path(temporary), recover=True
+            )
+            provisioner.target = self.aloha_target()
+            with (
+                mock.patch.object(
+                    provisioner,
+                    "read_state",
+                    return_value={
+                        "schema": 1,
+                        "status": "pending",
+                        "actions": {"gsf_id_dump": True},
+                    },
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess([], 0, ""),
+                ) as adb_run,
+            ):
+                self.assertTrue(provisioner.recover_actions())
+            self.assertTrue(provisioner.gsf_id_dump)
             self.assertEqual(adb_run.call_count, 1)
 
     def test_corepattern_artifacts_are_hashed_for_the_state_manifest(
@@ -2992,9 +3084,78 @@ class CorepatternRouteCliTest(unittest.TestCase):
             },
         )
 
+    def test_print_root_route_reports_the_route_without_changing_the_device(
+        self,
+    ) -> None:
+        with mock.patch.object(
+            sys,
+            "argv",
+            ["provision_portal.py", "--print-root-route"],
+        ):
+            arguments = parse_args()
+        self.assertTrue(arguments.print_root_route)
+        self.assertFalse(arguments.audio)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                print_root_route=True,
+            )
+            provisioner.target = self.aloha_target()
+            output = io.StringIO()
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=provisioner.target
+                ),
+                mock.patch.object(provisioner, "adb_run") as adb_run,
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.provision()
+            adb_run.assert_not_called()
+        self.assertIn("ROOT_ROUTE=corepattern", output.getvalue())
+
+    def test_print_root_route_is_rejected_with_provisioning_actions(self) -> None:
+        with mock.patch.object(
+            sys,
+            "argv",
+            ["provision_portal.py", "--print-root-route", "--audio"],
+        ):
+            with self.assertRaises(SystemExit):
+                parse_args()
+
+    def test_print_root_route_still_makes_the_requested_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            backup = directory / "portal-backup.tar.gz"
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                directory,
+                print_root_route=True,
+                backup_path=backup,
+            )
+            provisioner.target = self.aloha_target()
+            output = io.StringIO()
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=provisioner.target
+                ),
+                mock.patch.object(provisioner, "create_backup_bundle") as create,
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.provision()
+            create.assert_called_once_with(backup)
+        self.assertIn("ROOT_ROUTE=corepattern", output.getvalue())
+
     def test_dry_run_reports_the_restarts_each_run_makes(self) -> None:
         cases = (
             ({"permission_grants": True}, 2),
+            ({"permission_grants": True, "gsf_id_dump": True}, 2),
+            ({"gsf_id_dump": True}, 2),
             ({"permission_grants": True, "ota_prep": True}, 1),
             ({"permission_grants": True, "kiosk_permissions": True}, 3),
             ({"persistent_wireless_adb": True}, 3),
@@ -3472,6 +3633,44 @@ class CorepatternRouteCliTest(unittest.TestCase):
                 'echo "PORTAL_HELPER_END rc=$?"\n'
                 "sync\n",
             )
+
+    def test_gsf_id_dump_runner_script_copies_the_gsf_database(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                gsf_id_dump=True,
+            )
+            provisioner.target = self.aloha_target()
+            names, lines = provisioner.corepattern_runner_actions()
+            self.assertEqual(names, ["gsf_id_dump"])
+            copies = [
+                (
+                    "[ -f {source} ] && cat {source} > {destination} "
+                    "|| echo GSF_DB_NOT_COPIED name={name}"
+                ).format(
+                    source=(
+                        "/data/data/com.google.android.gsf/databases/" + name
+                    ),
+                    destination=destination,
+                    name=name,
+                )
+                for name, destination in (
+                    ("gservices.db", "/data/local/tmp/portal-gsf-db"),
+                    ("gservices.db-wal", "/data/local/tmp/portal-gsf-db-wal"),
+                )
+            ]
+            self.assertEqual(
+                lines,
+                ["previous_rc=$?"]
+                + copies
+                + ["echo GSF_DB_DONE", '(exit "$previous_rc")'],
+            )
+            script = provisioner.corepattern_helper_script(names, lines)
+            for line in copies:
+                self.assertIn(line + "\n", script)
+            self.assertIn("actions=gsf_id_dump", script)
 
     def test_corepattern_grant_options_notice_tracks_only_unported_options(
         self,
@@ -4000,6 +4199,37 @@ class CorepatternRouteCliTest(unittest.TestCase):
                 ["shell", "sync"],
             ],
         )
+
+    def test_corepattern_prepare_makes_the_gsf_database_copies_fresh(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555",
+                1,
+                pathlib.Path(temporary),
+                permission_grants=True,
+                gsf_id_dump=True,
+            )
+            provisioner.target = self.aloha_target()
+            with mock.patch.object(
+                provisioner,
+                "adb_run",
+                return_value=subprocess.CompletedProcess([], 0, ""),
+            ) as adb_run:
+                provisioner.prepare_corepattern_files()
+
+        commands = [call.args[0] for call in adb_run.call_args_list]
+        remove = next(c for c in commands if c[:3] == ["shell", "rm", "-f"])
+        touch = next(c for c in commands if c[:2] == ["shell", "touch"])
+        chmod = next(
+            c for c in commands if c[:3] == ["shell", "chmod", "666"]
+        )
+        for path in (
+            "/data/local/tmp/portal-gsf-db",
+            "/data/local/tmp/portal-gsf-db-wal",
+        ):
+            self.assertIn(path, remove)
+            self.assertIn(path, touch)
+            self.assertIn(path, chmod)
 
     def test_corepattern_prepare_warms_the_hook_blob_for_each_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -4580,6 +4810,59 @@ class CorepatternRouteCliTest(unittest.TestCase):
             "next=ready",
             output.getvalue(),
         )
+
+    def test_gsf_id_dump_provision_finishes_without_verification_restarts(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = pathlib.Path(temporary)
+            provisioner = PortalProvisioner(
+                "192.0.2.1:5555", 1, directory, gsf_id_dump=True
+            )
+            target = self.aloha_target()
+            boot_id = "11111111-1111-1111-1111-111111111111"
+            states: list[str] = []
+            output = io.StringIO()
+            with (
+                mock.patch.object(provisioner, "connect"),
+                mock.patch.object(
+                    provisioner, "verify_target", return_value=target
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "adb_run",
+                    return_value=subprocess.CompletedProcess(
+                        [], 1, boot_id + "\n"
+                    ),
+                ),
+                mock.patch.object(provisioner, "stage"),
+                mock.patch("provision_portal.build"),
+                mock.patch.object(
+                    provisioner, "corepattern_exploit", return_value=True
+                ),
+                mock.patch.object(
+                    provisioner,
+                    "write_state",
+                    side_effect=lambda status, *rest: states.append(status),
+                ),
+                mock.patch.object(provisioner, "reboot") as reboot,
+                mock.patch.object(
+                    provisioner, "connect_after_reboot", return_value=boot_id
+                ),
+                mock.patch.object(
+                    provisioner, "verify_across_two_reboots"
+                ) as verify,
+                mock.patch.dict(
+                    os.environ, {"PORTAL_SKIP_CLEAN_BOOT": "1"}
+                ),
+                mock.patch.object(sys, "stdout", output),
+            ):
+                provisioner.target = target
+                provisioner.provision()
+
+        reboot.assert_not_called()
+        verify.assert_not_called()
+        self.assertEqual(states, ["pending", "complete"])
 
     def test_ota_prep_with_persistent_wireless_adb_installs_the_property(
         self,
@@ -5426,6 +5709,8 @@ function Resolve-Serial { }
 function Wait-PortalReady { param([int]$TimeoutSeconds = 120) return $true }
 function Set-SetupScreenStep { param([int]$Phase, [string]$Key, [string]$State) $script:Log.Add("STEP: $Phase/$Key=$State") }
 function Set-PresenceMessengerTrust { param([string]$ClientCertHex) $script:Log.Add("PATCH: $ClientCertHex") }
+function Ask-PortalGsfIdCopy { param([switch]$ScreenRemoved) $script:Log.Add("GSFCOPY") }
+function Show-PortalGsfIdByHand { $script:Log.Add("GSFBYHAND") }
 function Disable-AppVerifier { }
 function Get-MessengerApk { return [pscustomobject]@{ Base = $script:Base; Parts = $script:Parts } }
 function Get-ApkSignerCert { param([string]$Apk, [int]$Sdk) return [pscustomobject]@{ Hex = $script:ClientHex; Sha256 = '0011223344556677' } }
@@ -7686,6 +7971,741 @@ Write-Output ('SINGLE: ' + $single.Detail)
         self.assertLess(active, stop)
         self.assertIn("Show-SetupScreenFailure", text)
 
+    def test_the_launcher_opens_the_play_store_once_to_start_google_services(
+        self,
+    ) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        body = re.search(
+            r"function Start-PortalGoogleApps \{(.*?)^\}",
+            path.read_text(encoding="utf-8"),
+            re.S | re.M,
+        )
+        if not body:
+            self.fail("the launcher has no Google Services wake-up")
+        harness = r"""
+$script:Log = New-Object System.Collections.Generic.List[string]
+$script:Monkey = '__MONKEY__'
+$script:Pids = '__PIDS__'
+function Write-Notice { param([string]$m) $script:Log.Add("NOTICE: $m") }
+function Show-SetupScreen { $script:Log.Add('SCREEN') }
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    $script:Log.Add('ADB: ' + ($AdbArgs -join ' '))
+    $joined = $AdbArgs -join ' '
+    if ($joined -match 'monkey') {
+        return [pscustomobject]@{ Output = $script:Monkey; Code = 0 }
+    }
+    if ($joined -match 'pidof') {
+        return [pscustomobject]@{ Output = $script:Pids; Code = 0 }
+    }
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+function Start-PortalGoogleApps {__BODY__
+}
+
+Start-PortalGoogleApps -TimeoutSeconds 1
+foreach ($line in $script:Log) { 'LOG: ' + $line }
+"""
+
+        def run(monkey: str, pids: str) -> list[str]:
+            script = self.screen_harness(
+                harness.replace("__BODY__", body.group(1))
+                .replace("__MONKEY__", monkey)
+                .replace("__PIDS__", pids)
+            )
+            result = self.run_screen_powershell(script)
+            self.assertEqual(
+                result.returncode, 0, result.stdout + result.stderr
+            )
+            return [
+                line[len("LOG: ") :]
+                for line in result.stdout.splitlines()
+                if line.startswith("LOG: ")
+            ]
+
+        log = run("Events injected: 1", "4242")
+        self.assertIn(
+            "ADB: shell monkey -p com.android.vending -c "
+            "android.intent.category.LAUNCHER 1",
+            log,
+        )
+        self.assertIn(
+            "ADB: shell pidof com.google.process.gservices",
+            log,
+        )
+        self.assertFalse(
+            any("gapps" in line for line in log if "pidof" in line)
+        )
+        self.assertIn("ADB: shell input keyevent KEYCODE_HOME", log)
+        self.assertIn("SCREEN", log)
+        self.assertEqual(
+            [line for line in log if line.startswith("NOTICE: ")], []
+        )
+
+        log = run("** No activities found to run, monkey aborted.", "")
+        self.assertIn(
+            "NOTICE: The Play Store did not open, so the Portal's ID may not "
+            "be readable yet.",
+            log,
+        )
+        self.assertNotIn(
+            "ADB: shell pidof com.google.process.gservices",
+            log,
+        )
+
+        log = run("Events injected: 1", "")
+        self.assertIn(
+            "NOTICE: Google Services did not start, so the Portal's ID may "
+            "not be readable yet.",
+            log,
+        )
+
+    def test_the_registration_box_carries_the_page_and_the_id(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        body = re.search(
+            r"function Show-PlayProtectRegistration \{(.*?)^\}",
+            text,
+            re.S | re.M,
+        )
+        command = re.search(
+            r"function Get-PortalGsfIdCommand \{(.*?)^\}",
+            text,
+            re.S | re.M,
+        )
+        if not body or not command:
+            self.fail("the launcher has no registration box or ID command")
+        harness = r"""
+$script:PlayProtectUrl = 'https://www.google.com/android/uncertified'
+$script:GsfHex = __HEX__
+$script:GsfDecimal = __DECIMAL__
+$script:CopiedHex = __COPIED_HEX__
+$script:CopiedDecimal = __COPIED_DECIMAL__
+$script:Answer = __ANSWER__
+$script:Route = '__ROUTE__'
+$script:PythonExe = 'C:\fake\resolved-python.exe'
+$script:Serial = '192.0.2.1:5555'
+$ToolRoot = 'C:\fake tool root'
+$script:Log = New-Object System.Collections.Generic.List[string]
+$script:Opened = ''
+function Get-PythonPath { return 'C:\fake\resolved-python.exe' }
+function Get-AdbPath { return 'C:\fake\adb.exe' }
+function Get-PortalRootRoute { return $script:Route }
+function Write-InfoBox {
+    param([string[]]$Lines)
+    foreach ($line in $Lines) { $script:Log.Add('BOX: ' + $line) }
+}
+function Get-PortalGsfId {
+    if (-not $script:GsfHex) { return $null }
+    return [pscustomobject]@{ Hex = $script:GsfHex; Decimal = $script:GsfDecimal }
+}
+function Read-YesNo {
+    param(
+        [Parameter(Mandatory)][string]$Prompt,
+        [Parameter(Mandatory)][string]$Invalid
+    )
+    $script:Log.Add('ASK')
+    return $script:Answer
+}
+function Start-Process { param([string]$FilePath) $script:Opened = $FilePath }
+function Get-PortalGsfIdCommand {__COMMAND__
+}
+function Ask-PortalGsfIdCopy {
+    param([switch]$ScreenRemoved)
+    $script:Log.Add('ASK-COPY screen-removed=' + $ScreenRemoved)
+    if ($script:CopiedHex) {
+        $script:GsfHex = $script:CopiedHex
+        $script:GsfDecimal = $script:CopiedDecimal
+    }
+}
+function Show-PlayProtectRegistration {__BODY__
+}
+
+Show-PlayProtectRegistration
+foreach ($line in $script:Log) { 'LOG: ' + $line }
+'OPENED: ' + $script:Opened
+"""
+
+        def run(
+            hexadecimal: str,
+            decimal: str,
+            answer: str,
+            copied_hex: str = "''",
+            copied_decimal: str = "''",
+            route: str = "corepattern",
+        ) -> str:
+            script = self.screen_harness(
+                harness.replace("__BODY__", body.group(1))
+                .replace("__COMMAND__", command.group(1))
+                .replace("__HEX__", hexadecimal)
+                .replace("__DECIMAL__", decimal)
+                .replace("__COPIED_HEX__", copied_hex)
+                .replace("__COPIED_DECIMAL__", copied_decimal)
+                .replace("__ANSWER__", answer)
+                .replace("__ROUTE__", route)
+            )
+            result = self.run_screen_powershell(script)
+            self.assertEqual(
+                result.returncode, 0, result.stdout + result.stderr
+            )
+            return result.stdout
+
+        with_id = run("'37e5cf893c8f714c'", "'4027853630086279500'", "$true")
+        self.assertIn(
+            "BOX:   https://www.google.com/android/uncertified", with_id
+        )
+        self.assertIn("BOX:   37e5cf893c8f714c", with_id)
+        self.assertIn("BOX:   4027853630086279500", with_id)
+        self.assertIn("ASK", with_id)
+        self.assertIn(
+            "OPENED: https://www.google.com/android/uncertified", with_id
+        )
+        self.assertNotIn("ASK-COPY", with_id)
+
+        without_id = run("''", "''", "$false")
+        self.assertIn(
+            "BOX:   https://www.google.com/android/uncertified", without_id
+        )
+        self.assertIn("ASK-COPY screen-removed=True", without_id)
+        self.assertIn("Re-run OpenPortal and answer [Y]", without_id)
+        self.assertIn("open it once so Google Services writes the ID", without_id)
+        self.assertIn("gsf_id.py", without_id)
+        self.assertIn("resolved-python.exe", without_id)
+        self.assertIn("C:\\fake tool root\\tools\\provision_portal.py", without_id)
+        self.assertIn("--serial \"192.0.2.1:5555\"", without_id)
+        self.assertNotIn("google.com/android/find", without_id)
+        self.assertNotIn("BOX:   37e5cf893c8f714c", without_id)
+        self.assertNotIn("OPENED: http", without_id)
+
+        other_route = run("''", "''", "$false", route="ghostlock")
+        self.assertIn(
+            "BOX:   https://www.google.com/android/uncertified", other_route
+        )
+        self.assertIn("open it once so Google Services writes the ID", other_route)
+        self.assertNotIn("Re-run OpenPortal", other_route)
+        self.assertNotIn("gsf_id.py", other_route)
+        self.assertNotIn("provision_portal.py", other_route)
+
+        copied = run(
+            "''",
+            "''",
+            "$true",
+            copied_hex="'37e5cf893c8f714c'",
+            copied_decimal="'4027853630086279500'",
+        )
+        self.assertIn("ASK-COPY screen-removed=True", copied)
+        self.assertIn("BOX:   37e5cf893c8f714c", copied)
+
+    def test_the_registration_text_does_not_point_at_googles_device_list(
+        self,
+    ) -> None:
+        # Google's device list does not display the ID, so neither the launcher nor
+        # the readme may send the user there for it.
+        for path, name in (
+            (ROOT.parent / "OpenPortal.ps1", "the launcher"),
+            (ROOT.parent / "Readme.md", "the readme"),
+        ):
+            with self.subTest(name=name):
+                if not path.is_file():
+                    self.skipTest(f"{name} is not here")
+                self.assertNotIn(
+                    "google.com/android/find",
+                    path.read_text(encoding="utf-8"),
+                    str(path),
+                )
+
+    def test_the_id_reader_never_fetches_python_after_the_run(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        body = re.search(
+            r"function Get-PortalGsfId \{(.*?)^\}",
+            path.read_text(encoding="utf-8"),
+            re.S | re.M,
+        )
+        if not body:
+            self.fail("the launcher has no ID reader")
+        self.assertNotIn("Ensure-Python", body.group(1))
+
+    def test_the_launcher_asks_for_the_id_copy_only_on_the_core_pattern_route(
+        self,
+    ) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        self.assertIn("function Get-PortalRootRoute", text)
+        # The copy action is refused on the other route, so it is asked for only
+        # when the device reports the core-pattern route.
+        guarded = re.findall(
+            r'if \(\(Get-PortalRootRoute\) -eq "corepattern"\)[^\n]*--gsf-id-dump',
+            text,
+        )
+        self.assertEqual(len(guarded), 2, text.count("--gsf-id-dump"))
+
+    def test_the_play_protect_state_is_declared_at_the_top(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        head = text[: text.index("function Assert-RebuildToolchain")]
+        for name in ("$script:PortalRootRoute", "$script:GsfIdCopyAsked"):
+            self.assertIn(name + " =", head)
+
+    def test_the_root_route_query_gives_the_provisioner_a_log_dir(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        body = re.search(
+            r"function Get-PortalRootRoute \{(.*?)^\}", text, re.S | re.M
+        )
+        if not body:
+            self.fail("the launcher has no root route query")
+        self.assertIn("--print-root-route", body.group(1))
+        self.assertIn("--log-dir", body.group(1))
+
+    def test_the_closing_box_follows_the_phases_that_can_copy_the_id(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        tail = text[text.index("PORTAL_PROVISION_OK"):]
+        self.assertIn("Show-PlayProtectRegistration", tail)
+        self.assertIn("@(2, 3, 5) -contains", tail)
+        self.assertNotIn("if ($ran -contains 2)", tail)
+
+    def run_id_copy_question(
+        self,
+        *,
+        copy: bool = False,
+        route: str = "corepattern",
+        answer: bool = True,
+        code: int = 0,
+        asked: bool = False,
+    ) -> tuple[str, str, list[str]]:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        body = re.search(
+            r"function Ask-PortalGsfIdCopy \{(.*?)^\}",
+            path.read_text(encoding="utf-8"),
+            re.S | re.M,
+        )
+        if not body:
+            self.fail("the launcher has no ID copy question")
+        root = str(ROOT).replace("'", "''")
+        harness = r"""
+$script:Log = New-Object System.Collections.Generic.List[string]
+$script:Copy = __COPY__
+$script:Route = '__ROUTE__'
+$script:Answer = __ANSWER__
+$script:Code = __CODE__
+$script:GsfIdCopyAsked = __ASKED__
+$script:PythonExe = 'C:\fake\python.exe'
+$script:LogDir = 'C:\fake\log'
+$script:Serial = '192.0.2.1:5555'
+$script:SetupScreenLive = $true
+$script:SetupScreenPackage = 'dev.portal.setupscreen'
+$Attempts = 12
+$ToolRoot = '__TOOLROOT__'
+function Test-PortalGsfIdCopy { return $script:Copy }
+function Get-PortalRootRoute { return $script:Route }
+function Get-PythonPath { return 'C:\fake\python.exe' }
+function Read-YesNo {
+    param([Parameter(Mandatory)][string]$Prompt, [Parameter(Mandatory)][string]$Invalid)
+    $script:Log.Add('PROMPT: ' + $Prompt)
+    $script:Log.Add('INVALID: ' + $Invalid)
+    return $script:Answer
+}
+function Write-Notice { param([string]$m) $script:Log.Add('NOTICE: ' + $m) }
+function Invoke-Provisioner {
+    param([string[]]$PyArgs, [string]$LogDir)
+    $script:Log.Add('RUN: ' + ($PyArgs -join ' '))
+    return [pscustomobject]@{ Code = $script:Code; Error = 'boom' }
+}
+function Ask-PortalGsfIdCopy {__BODY__
+}
+$first = Ask-PortalGsfIdCopy
+'RESULT: ' + $(if ($null -eq $first) { 'null' } else { "$first" })
+$second = Ask-PortalGsfIdCopy
+'RESULT2: ' + $(if ($null -eq $second) { 'null' } else { "$second" })
+foreach ($line in $script:Log) { 'LOG: ' + $line }
+"""
+        script = (
+            harness.replace("__BODY__", body.group(1))
+            .replace("__COPY__", "$true" if copy else "$false")
+            .replace("__ROUTE__", route)
+            .replace("__ANSWER__", "$true" if answer else "$false")
+            .replace("__CODE__", str(code))
+            .replace("__ASKED__", "$true" if asked else "$false")
+            .replace("__TOOLROOT__", root)
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        first = next(
+            (
+                line[len("RESULT: ") :]
+                for line in lines
+                if line.startswith("RESULT: ")
+            ),
+            None,
+        )
+        second = next(
+            (
+                line[len("RESULT2: ") :]
+                for line in lines
+                if line.startswith("RESULT2: ")
+            ),
+            None,
+        )
+        log = [
+            line[len("LOG: ") :]
+            for line in lines
+            if line.startswith("LOG: ")
+        ]
+        return first, second, log
+
+    def test_the_id_copy_question_matches_the_agreed_wording(self) -> None:
+        _, _, log = self.run_id_copy_question(answer=True)
+        prompts = [
+            line[len("PROMPT: ") :]
+            for line in log
+            if line.startswith("PROMPT: ")
+        ]
+        self.assertEqual(
+            prompts,
+            [
+                "You will need to register the device with Google in order for the "
+                "Play Store to continue to work long term.  The step that copies "
+                "the ID needed for this was skipped, either because you chose to "
+                "skip it or because the work it does was already completed in a "
+                "previous run.  We can run the process to extract the ID now, if "
+                "you'd like.  The device will need to run the exploit, which "
+                "reboots it (possibly more than once); the ID will be provided "
+                "afterwards.  If you don't want to do this now, you can re-run "
+                "OpenPortal at any time to get the ID.  Would you like to run the "
+                "exploit to get the ID now? [Y] [N]",
+            ],
+        )
+        self.assertIn(
+            "INVALID: Invalid key, please type [Y] to run the exploit and get the "
+            "ID now or [N] to skip it.",
+            log,
+        )
+
+    def test_the_id_copy_question_is_asked_once_per_run(self) -> None:
+        first, second, log = self.run_id_copy_question(answer=True)
+        self.assertEqual(first, "True")
+        self.assertEqual(second, "null")
+        self.assertEqual(
+            sum(1 for line in log if line.startswith("PROMPT: ")), 1
+        )
+        self.assertEqual(sum(1 for line in log if line.startswith("RUN: ")), 1)
+
+    def test_the_id_copy_question_is_skipped_when_it_is_not_needed(self) -> None:
+        for label, options in (
+            ("a copy exists", {"copy": True}),
+            ("the route cannot copy", {"route": "ghostlock"}),
+            ("it was already asked", {"asked": True}),
+        ):
+            with self.subTest(label=label):
+                first, _, log = self.run_id_copy_question(**options)
+                self.assertEqual(first, "null")
+                self.assertFalse(
+                    [line for line in log if line.startswith("PROMPT: ")]
+                )
+                self.assertFalse(
+                    [line for line in log if line.startswith("RUN: ")]
+                )
+
+    def test_declining_the_id_copy_returns_false_without_running(self) -> None:
+        first, second, log = self.run_id_copy_question(answer=False)
+        self.assertEqual(first, "False")
+        self.assertEqual(second, "null")
+        self.assertEqual(
+            sum(1 for line in log if line.startswith("PROMPT: ")), 1
+        )
+        self.assertFalse([line for line in log if line.startswith("RUN: ")])
+
+    def test_agreeing_to_the_id_copy_runs_the_dump_only_exploit(self) -> None:
+        first, _, log = self.run_id_copy_question(answer=True)
+        self.assertEqual(first, "True")
+        runs = [line[len("RUN: ") :] for line in log if line.startswith("RUN: ")]
+        self.assertEqual(len(runs), 1)
+        self.assertIn("--gsf-id-dump", runs[0])
+        self.assertIn("--skip-build", runs[0])
+        self.assertIn("--serial 192.0.2.1:5555", runs[0])
+        self.assertIn("--screen-package dev.portal.setupscreen", runs[0])
+
+    def test_a_failed_id_copy_run_is_reported(self) -> None:
+        _, _, log = self.run_id_copy_question(answer=True, code=1)
+        notices = [
+            line[len("NOTICE: ") :]
+            for line in log
+            if line.startswith("NOTICE: ")
+        ]
+        self.assertTrue(
+            any("did not finish" in notice for notice in notices), notices
+        )
+
+    def test_a_run_that_makes_no_copy_says_so(self) -> None:
+        _, _, log = self.run_id_copy_question(answer=True)
+        notices = [
+            line[len("NOTICE: ") :]
+            for line in log
+            if line.startswith("NOTICE: ")
+        ]
+        self.assertTrue(
+            any("not there to copy yet" in notice for notice in notices),
+            notices,
+        )
+
+    def test_declining_the_id_copy_prints_the_page_and_the_command(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        body = re.search(
+            r"function Show-PortalGsfIdByHand \{(.*?)^\}", text, re.S | re.M
+        )
+        command = re.search(
+            r"function Get-PortalGsfIdCommand \{(.*?)^\}", text, re.S | re.M
+        )
+        if not body or not command:
+            self.fail("the launcher has no by-hand message or ID command")
+        harness = r"""
+$script:PlayProtectUrl = 'https://www.google.com/android/uncertified'
+$script:Log = New-Object System.Collections.Generic.List[string]
+$script:PythonExe = 'C:\fake\resolved-python.exe'
+$script:Serial = ''
+$ToolRoot = 'C:\fake tool root'
+function Get-PythonPath { return 'C:\fake\resolved-python.exe' }
+function Get-AdbPath { return 'C:\fake\adb.exe' }
+function Write-Notice { param([string]$m) $script:Log.Add('NOTICE: ' + $m) }
+function Write-Host { param([string]$m) $script:Log.Add('HOST: ' + $m) }
+function Get-PortalGsfIdCommand {__COMMAND__
+}
+function Show-PortalGsfIdByHand {__BODY__
+}
+Show-PortalGsfIdByHand
+foreach ($line in $script:Log) { 'LOG: ' + $line }
+"""
+        script = self.screen_harness(
+            harness.replace("__BODY__", body.group(1)).replace(
+                "__COMMAND__", command.group(1)
+            )
+        )
+        result = self.run_screen_powershell(script)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(
+            "https://www.google.com/android/uncertified", result.stdout
+        )
+        self.assertIn("resolved-python.exe", result.stdout)
+        self.assertIn("gsf_id.py", result.stdout)
+        self.assertIn("C:\\fake tool root\\tools\\provision_portal.py", result.stdout)
+        self.assertIn("--serial \"<the Portal's serial>\"", result.stdout)
+
+    def test_the_skipped_id_copy_points_ask_before_copying(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        for name in ("Invoke-Phase3", "Invoke-Phase5"):
+            body = re.search(
+                r"function " + name + r" \{(.*?)^\}", text, re.S | re.M
+            )
+            if not body:
+                self.fail(f"the launcher has no {name}")
+            self.assertIn("Ask-PortalGsfIdCopy", body.group(1))
+            self.assertIn("Show-PortalGsfIdByHand", body.group(1))
+
+    def test_the_id_reader_prints_the_hexadecimal_form_and_the_decimal_one(
+        self,
+    ) -> None:
+        # Google's page asks for the ID in hexadecimal; the database holds it in
+        # decimal. The reader has to hand over both forms.
+        reader = ROOT.parent / "tools/gsf_id.py"
+        if not reader.is_file():
+            self.skipTest("the launcher's ID reader is not here")
+        hexadecimal = "37e5cf893c8f714c"
+        decimal = "4027853630086279500"
+        cases = (
+            ("stored in decimal", decimal, (hexadecimal, decimal)),
+            ("stored in hexadecimal", hexadecimal, (hexadecimal, decimal)),
+            (
+                "stored as 16 hexadecimal digits without letters",
+                "0000000012345678",
+                ("0000000012345678", "305419896"),
+            ),
+            ("a short value is padded", "1234", ("00000000000004d2", "1234")),
+            (
+                "a negative signed value is printed unsigned",
+                "-1",
+                ("ffffffffffffffff", "18446744073709551615"),
+            ),
+        )
+        for label, stored, expected in cases:
+            with self.subTest(label=label):
+                with tempfile.TemporaryDirectory() as temporary:
+                    database = pathlib.Path(temporary) / "gservices.db"
+                    connection = sqlite3.connect(database)
+                    try:
+                        connection.execute(
+                            "create table main (name text primary key, value text)"
+                        )
+                        connection.execute(
+                            "insert into main values ('android_id', ?)",
+                            (stored,),
+                        )
+                        connection.commit()
+                    finally:
+                        connection.close()
+                    result = subprocess.run(
+                        [sys.executable, str(reader), str(database)],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                self.assertEqual(
+                    result.returncode, 0, result.stdout + result.stderr
+                )
+                self.assertEqual(
+                    result.stdout.split(),
+                    [f"hex={expected[0]}", f"decimal={expected[1]}"],
+                )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            database = pathlib.Path(temporary) / "gservices.db"
+            connection = sqlite3.connect(database)
+            try:
+                connection.execute(
+                    "create table main (name text primary key, value text)"
+                )
+                connection.execute(
+                    "insert into main values ('android_id', 'not a number')"
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            result = subprocess.run(
+                [sys.executable, str(reader), str(database)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("hex=", result.stdout)
+
+    def test_the_id_copy_counts_only_when_the_id_can_be_read(self) -> None:
+        path = ROOT.parent / "OpenPortal.ps1"
+        if not path.is_file():
+            self.skipTest("the OpenPortal launcher is not here")
+        text = path.read_text(encoding="utf-8")
+        getter = re.search(
+            r"function Get-PortalGsfId \{(.*?)^\}", text, re.S | re.M
+        )
+        tester = re.search(
+            r"function Test-PortalGsfIdCopy \{(.*?)^\}", text, re.S | re.M
+        )
+        if not getter or not tester:
+            self.fail("the launcher has no ID reader or copy test")
+        reader = ROOT.parent / "tools/gsf_id.py"
+        if not reader.is_file():
+            self.skipTest("the launcher's ID reader is not here")
+        with tempfile.TemporaryDirectory() as temporary:
+            fixtures = pathlib.Path(temporary)
+            cases = {}
+            for name, stored in (("valid", "4027853630086279500"), ("negative", "-1")):
+                database = fixtures / f"{name}.db"
+                connection = sqlite3.connect(database)
+                try:
+                    connection.execute(
+                        "create table main (name text primary key, value text)"
+                    )
+                    connection.execute(
+                        "insert into main values ('android_id', ?)", (stored,)
+                    )
+                    connection.commit()
+                finally:
+                    connection.close()
+                cases[name] = database.name
+            stale = fixtures / "stale.db"
+            connection = sqlite3.connect(stale)
+            try:
+                connection.execute(
+                    "create table main (name text primary key, value text)"
+                )
+                connection.commit()
+            finally:
+                connection.close()
+            cases["stale"] = stale.name
+            corrupt = fixtures / "corrupt.db"
+            corrupt.write_bytes(b"not a sqlite database")
+            cases["corrupt"] = corrupt.name
+            harness = r"""
+$script:Fixture = ''
+$script:Fixtures = '__FIXTURES__'
+$script:GsfDbRemote = '/data/local/tmp/portal-gsf-db'
+$script:PythonExe = '__PYTHON__'
+$script:Log = New-Object System.Collections.Generic.List[string]
+$tools = Join-Path $PSScriptRoot 'tools'
+New-Item -ItemType Directory -Force -Path $tools | Out-Null
+Copy-Item -LiteralPath '__READER__' -Destination (Join-Path $tools 'gsf_id.py') -Force
+function Invoke-AdbQuiet {
+    param([Parameter(ValueFromRemainingArguments = $true)][string[]]$AdbArgs)
+    if ($AdbArgs[0] -eq 'pull') {
+        $remote = $AdbArgs[1]
+        $local = $AdbArgs[2]
+        $source = Join-Path $script:Fixtures $script:Fixture
+        if ($remote -eq $script:GsfDbRemote -and (Test-Path -LiteralPath $source)) {
+            Copy-Item -LiteralPath $source -Destination $local -Force
+            return [pscustomobject]@{ Output = ''; Code = 0 }
+        }
+        return [pscustomobject]@{ Output = 'no such file'; Code = 1 }
+    }
+    return [pscustomobject]@{ Output = ''; Code = 0 }
+}
+function Get-PortalGsfId {__GETTER__
+}
+function Test-PortalGsfIdCopy {__TESTER__
+}
+foreach ($name in @('valid', 'negative', 'stale', 'corrupt', 'missing')) {
+    $script:Fixture = $name + '.db'
+    "$name=" + (Test-PortalGsfIdCopy)
+}
+"""
+            script = self.screen_harness(
+                harness.replace("__GETTER__", getter.group(1))
+                .replace("__TESTER__", tester.group(1))
+                .replace("__FIXTURES__", str(fixtures).replace("'", "''"))
+                .replace("__PYTHON__", sys.executable.replace("'", "''"))
+                .replace("__READER__", str(reader).replace("'", "''"))
+            )
+            result = self.run_screen_powershell(script)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        answers = dict(
+            line.split("=", 1)
+            for line in result.stdout.splitlines()
+            if re.match(r"^[a-z]+=(True|False)$", line)
+        )
+        self.assertEqual(
+            answers,
+            {
+                "valid": "True",
+                "negative": "True",
+                "stale": "False",
+                "corrupt": "False",
+                "missing": "False",
+            },
+            result.stdout + result.stderr,
+        )
+
     def phase2_script(self, *, installed_gms: str) -> str:
         path = ROOT.parent / "OpenPortal.ps1"
         if not path.is_file():
@@ -7710,6 +8730,7 @@ function Resolve-Serial { }
 function Wait-PortalReady { param([int]$TimeoutSeconds = 120) return $true }
 function Disable-AppVerifier { }
 function Enable-BatteryExemption { param([string]$Package) $script:Log.Add("EXEMPT: $Package") }
+function Start-PortalGoogleApps { $script:Log.Add("GOOGLE-APPS") }
 function Set-SetupScreenStep { param([int]$Phase, [string]$Key, [string]$State) }
 function Test-PackageInstalled { param([string]$Package) return $script:Installed.Contains($Package) }
 function Install-Apk { param([string]$Path, [string]$Package) $script:Log.Add("INSTALL: $Package") }
@@ -7780,6 +8801,16 @@ foreach ($line in $script:Log) { 'LOG: ' + $line }
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("RESULT: ok", result.stdout)
         self.assertIn("EXEMPT: com.google.android.gms", result.stdout)
+
+    def test_phase_2_opens_the_play_store_even_when_it_was_already_installed(
+        self,
+    ) -> None:
+        result = self.run_screen_powershell(
+            self.phase2_script(installed_gms="26.44.32")
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("RESULT: ok", result.stdout)
+        self.assertIn("GOOGLE-APPS", result.stdout)
 
     def test_the_skip_message_follows_what_the_portal_already_holds(self) -> None:
         cases = (
